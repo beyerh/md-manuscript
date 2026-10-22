@@ -1,0 +1,9 @@
+{
+  "id": "review-critic",
+  "name": "Review Critic",
+  "version": "2.1.1",
+  "minAppVersion": "1.7.2",
+  "description": "Review and CriticMarkup-style comments for markdown notes.",
+  "author": "Daniel Rohrbach",
+  "isDesktopOnly": false
+}

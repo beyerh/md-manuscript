@@ -4,24 +4,6 @@
     "type": "split",
     "children": [
       {
-        "id": "9dc09c3d52114162",
-        "type": "tabs",
-        "children": [
-          {
-            "id": "5d6a65ecd5bbfcb4",
-            "type": "leaf",
-            "state": {
-              "type": "pdf",
-              "state": {
-                "file": "export/Exam.pdf"
-              },
-              "icon": "lucide-file-text",
-              "title": "Exam"
-            }
-          }
-        ]
-      },
-      {
         "id": "e6a6d0a084c67704",
         "type": "tabs",
         "children": [
@@ -29,12 +11,14 @@
             "id": "fed4ebdc5d7b65c2",
             "type": "leaf",
             "state": {
-              "type": "pdf",
+              "type": "markdown",
               "state": {
-                "file": "export/Exam.pdf"
+                "file": "01-md-manuscript-frontmatter.md",
+                "mode": "source",
+                "source": false
               },
-              "icon": "lucide-file-text",
-              "title": "Exam"
+              "icon": "lucide-file",
+              "title": "01-md-manuscript-frontmatter"
             }
           }
         ]
@@ -57,7 +41,9 @@
               "type": "file-explorer",
               "state": {
                 "sortOrder": "alphabetical",
-                "autoReveal": true
+                "autoReveal": true,
+                "showSearch": false,
+                "searchQuery": ""
               },
               "icon": "lucide-folder-closed",
               "title": "Files"
@@ -187,21 +173,39 @@
             "state": {
               "type": "version-control-view",
               "state": {},
-              "icon": "history",
-              "title": "Version control"
+              "icon": "lucide-ghost",
+              "title": "version-control-view"
+            }
+          },
+          {
+            "id": "696cbbd6aa4036b2",
+            "type": "leaf",
+            "state": {
+              "type": "review-comments-pane",
+              "state": {},
+              "icon": "message-square",
+              "title": "Review comments"
+            }
+          },
+          {
+            "id": "6f1f86b1e9a70234",
+            "type": "leaf",
+            "state": {
+              "type": "review-changes-pane",
+              "state": {},
+              "icon": "git-compare",
+              "title": "Tracked changes"
             }
           }
         ],
-        "currentTab": 4
+        "currentTab": 7
       }
     ],
     "direction": "horizontal",
-    "width": 200,
-    "collapsed": true
+    "width": 402.65234375
   },
   "left-ribbon": {
     "hiddenItems": {
-      "digitalgarden:Digital Garden Publication Center": false,
       "switcher:Open quick switcher": false,
       "graph:Open graph view": false,
       "canvas:Create new canvas": false,
@@ -212,10 +216,11 @@
       "terminal:Open terminal": false,
       "templater-obsidian:Templater": false,
       "obsidian-md-manuscript:Build Manuscript": false,
-      "version-control:Open version control": false
+      "version-control:Open version control": false,
+      "digitalgarden:Digital Garden Publication Center": false
     }
   },
-  "active": "beb314a26d857518",
+  "active": "6f1f86b1e9a70234",
   "lastOpenFiles": [
     "_temp_config.yaml",
     "_temp_Exam_merged.md",

@@ -1,7 +1,6 @@
 [
   "obsidian-pandoc-reference-list",
   "obsidian-zotero-desktop-connector",
-  "commentator",
   "editing-toolbar",
   "terminal",
   "manuscript-build",
@@ -12,5 +11,6 @@
   "obsidian-md-manuscript",
   "OA-file-hider",
   "version-control",
-  "digitalgarden"
+  "digitalgarden",
+  "review-critic"
 ]

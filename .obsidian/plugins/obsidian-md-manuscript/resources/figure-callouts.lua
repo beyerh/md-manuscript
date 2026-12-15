@@ -216,39 +216,49 @@ local function process_citation_spacing(inlines)
   return inlines
 end
 
--- Resolve @Fig:/@Tbl: citations to raw LaTeX references inside captions that
--- are rendered as raw LaTeX (pandoc-crossref cannot reach them there).
+-- Resolve a single @Fig:/@Tbl: citation for use inside captions that are
+-- rendered as raw LaTeX (pandoc-crossref cannot reach them there).
+-- Returns a replacement inline, or nil if the citation should be left as-is.
+local function caption_cite_replacement(cite)
+  if #cite.citations ~= 1 then return nil end
+  local citation = cite.citations[1]
+  local id = citation.id
+  local prefix = nil
+  local norm_id = nil
+  if id:match("^[Ff]ig:") then
+    prefix = fig_prefix
+    norm_id = id:gsub("^[Ff]ig:", "fig:")
+  elseif id:match("^[Tt]bl:") then
+    prefix = tbl_prefix
+    norm_id = id:gsub("^[Tt]bl:", "tbl:")
+  end
+  if not prefix then return nil end
+
+  if #citation.suffix > 0 and citation.suffix[1].t == "Space" then
+    table.remove(citation.suffix, 1)
+  end
+  local ext = external_labels[norm_id]
+  if ext then
+    -- Cross-document reference: plain text (no hyperlink possible)
+    local text = prefix .. "\u{00A0}" .. ext.num .. stringify(citation.suffix)
+    return pandoc.Str(text)
+  end
+  local suffix = ""
+  if #citation.suffix > 0 then
+    suffix = render_inlines_as_latex(citation.suffix)
+  end
+  return pandoc.RawInline("latex", prefix .. "~\\ref{" .. norm_id .. "}" .. suffix)
+end
+
+-- Resolve @Fig:/@Tbl: citations inside caption inlines, recursing into
+-- nested containers like Strong/Emph (e.g. **@Tbl:label**).
 local function resolve_caption_cites(inlines)
   for i, inline in ipairs(inlines) do
-    if inline.t == "Cite" and #inline.citations == 1 then
-      local citation = inline.citations[1]
-      local id = citation.id
-      local prefix = nil
-      local norm_id = nil
-      if id:match("^[Ff]ig:") then
-        prefix = fig_prefix
-        norm_id = id:gsub("^[Ff]ig:", "fig:")
-      elseif id:match("^[Tt]bl:") then
-        prefix = tbl_prefix
-        norm_id = id:gsub("^[Tt]bl:", "tbl:")
-      end
-      if prefix then
-        if #citation.suffix > 0 and citation.suffix[1].t == "Space" then
-          table.remove(citation.suffix, 1)
-        end
-        local ext = external_labels[norm_id]
-        if ext then
-          -- Cross-document reference: plain text (no hyperlink possible)
-          local text = prefix .. " " .. ext.num .. stringify(citation.suffix)
-          inlines[i] = pandoc.Str(text)
-        else
-          local suffix = ""
-          if #citation.suffix > 0 then
-            suffix = render_inlines_as_latex(citation.suffix)
-          end
-          inlines[i] = pandoc.RawInline("latex", prefix .. "~\\ref{" .. norm_id .. "}" .. suffix)
-        end
-      end
+    if inline.t == "Cite" then
+      local replacement = caption_cite_replacement(inline)
+      if replacement then inlines[i] = replacement end
+    else
+      inlines[i] = pandoc.walk_inline(inline, { Cite = caption_cite_replacement })
     end
   end
   return inlines
@@ -288,7 +298,7 @@ function Cite(cite)
   -- Wrap in a marked Span so process_citation_spacing (which runs at the
   -- enclosing Para level, after this handler) can merge a following
   -- sub-figure label ("Figure 2" + "b" -> "Figure 2b").
-  local content = { pandoc.Str(prefix .. " " .. ext.num) }
+  local content = { pandoc.Str(prefix .. "\u{00A0}" .. ext.num) }
   for _, inl in ipairs(citation.suffix) do
     table.insert(content, inl)
   end

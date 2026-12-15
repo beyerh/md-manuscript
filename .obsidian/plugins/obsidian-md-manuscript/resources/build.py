@@ -1136,6 +1136,73 @@ def extract_si_citations(si_file: Optional[str] = None) -> str:
     return "; ".join(sorted(filtered))
 
 
+# Filenames that look like a backup or duplicate of a real document. These
+# repeat the labels of the document they were copied from, so they must not
+# contribute cross-document numbers -- otherwise a stale copy silently
+# overrides the live document and references point at the wrong figure.
+BACKUP_NAME_RE = re.compile(
+    r"(?:^~|~$|[-_. ](?:backup|bak|old|orig|copy|alt|draft)s?\d*$"
+    r"|[-_. ](?:backup|bak|old|orig|copy)[-_. ]|conflicted[-_. ]copy)",
+    re.IGNORECASE,
+)
+
+
+CALLOUT_LINE_RE = re.compile(r"^\s*>\s*\[!(figure|table)\]")
+
+
+def _transclusion_target(name: str) -> str:
+    """Normalise the filename inside an Obsidian ``![[...]]`` transclusion."""
+    name = name.split("|", 1)[0].strip()
+    if name and not name.lower().endswith(".md"):
+        name += ".md"
+    return name
+
+
+def strip_code_fences(content: str) -> str:
+    """Drop fenced code blocks from a Markdown document.
+
+    Used when a document is read for its labels rather than for output, so
+    that documentation files (README.md, WRITING.md) cannot contribute the
+    example callouts and ``![[transclusions]]`` they show inside fences.
+    """
+    out = []
+    fence: Optional[str] = None
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def iter_label_lines(content: str):
+    """Yield the callout lines of a Markdown document.
+
+    Fenced code blocks are skipped and only lines that actually open a
+    ``> [!figure]`` / ``> [!table]`` callout are returned. Documentation files
+    (README.md, WRITING.md) show example callouts both inside code fences and
+    inline in prose (``- Example: `> [!figure] #fig:myfig pos=b` ...``); those
+    are samples, not real labels, and must not be counted.
+    """
+    fence: Optional[str] = None
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            fence = stripped[:3]
+            continue
+        if CALLOUT_LINE_RE.match(line):
+            yield line
+
+
 def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, str]]:
     """Scan other markdown files in the project root for figure/table labels.
 
@@ -1143,16 +1210,55 @@ def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, s
     and vice versa). When building the SI document, external figures/tables
     use plain numbers (main text); otherwise they get an S prefix
     (supplementary).
+
+    Backup-looking files and fenced code examples are ignored, and the first
+    file to define a label wins, so that leaving a copy of the SI in the vault
+    root cannot change the numbers of the live document.
     """
     external: Dict[str, Dict[str, str]] = {}
+    source_of: Dict[str, str] = {}
+    conflicts: Dict[str, List[str]] = {}
+    skipped: List[str] = []
     try:
         src_path = Path(source_file).resolve()
     except Exception:
         return external
 
-    prefix = "" if is_si else "S"
+    def register(label: str, num: str, origin: str) -> None:
+        if label in external:
+            if external[label]["num"] != num:
+                conflicts.setdefault(
+                    label, [f"{source_of[label]} -> {external[label]['num']}"]
+                ).append(f"{origin} -> {num}")
+            return  # first definition wins
+        external[label] = {"num": num}
+        source_of[label] = origin
+
+    candidates = []
     for md_file in sorted(Path(".").glob("*.md")):
         if md_file.name.startswith("_temp"):
+            continue
+        if BACKUP_NAME_RE.search(md_file.stem):
+            skipped.append(md_file.name)
+            continue
+        candidates.append(md_file)
+
+    # Files that are transcluded into another document are part of that
+    # document, not documents in their own right: they must be counted in
+    # place (so a transcluded table shifts the numbers of the tables after
+    # it), never a second time as a standalone file.
+    transcluded = set()
+    for md_file in candidates:
+        try:
+            text = md_file.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for name in re.findall(r"!\[\[(.*?)\]\]", strip_code_fences(text)):
+            transcluded.add(_transclusion_target(name))
+
+    prefix = "" if is_si else "S"
+    for md_file in candidates:
+        if md_file.name in transcluded:
             continue
         try:
             if md_file.resolve() == src_path:
@@ -1160,23 +1266,43 @@ def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, s
         except Exception:
             pass
         try:
-            content = md_file.read_text(encoding="utf-8")
+            body = strip_code_fences(md_file.read_text(encoding="utf-8"))
         except Exception:
             continue
 
+        # Only real documents are scanned. A file with no callout of its own
+        # and nothing transcluded into it (README.md, WRITING.md) holds no
+        # labels, and resolving its prose examples would emit spurious
+        # "transcluded file not found" warnings.
+        has_callout = any(CALLOUT_LINE_RE.match(line) for line in body.splitlines())
+        has_transclusion = any(
+            (md_file.parent / _transclusion_target(name)).exists()
+            for name in re.findall(r"!\[\[(.*?)\]\]", body)
+        )
+        if not has_callout and not has_transclusion:
+            continue
+
+        content = resolve_transclusions(body, md_file.parent)
+
         fig_num = 0
         tbl_num = 0
-        for line in content.splitlines():
+        for line in iter_label_lines(content):
             if "[!figure]" in line:
                 fig_num += 1
                 match = re.search(r"#(fig:[a-zA-Z0-9_\-]+)", line)
                 if match:
-                    external[match.group(1)] = {"num": f"{prefix}{fig_num}"}
+                    register(match.group(1), f"{prefix}{fig_num}", md_file.name)
             elif "[!table]" in line:
                 tbl_num += 1
                 match = re.search(r"#(tbl:[a-zA-Z0-9_\-]+)", line)
                 if match:
-                    external[match.group(1)] = {"num": f"{prefix}{tbl_num}"}
+                    register(match.group(1), f"{prefix}{tbl_num}", md_file.name)
+
+    if skipped:
+        print(f"   Ignoring backup-looking file(s): {', '.join(skipped)}")
+    for label, where in conflicts.items():
+        print(f"   Warning: '{label}' defined in several files ({'; '.join(where)});")
+        print(f"            using {external[label]['num']} from {source_of[label]}.")
 
     return external
 

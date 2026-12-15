@@ -281,6 +281,14 @@ The table template looks like this:
 
 This works for all output formats (PDF, LaTeX, Word, flattened Markdown) and requires no configuration: the build script scans the other Markdown files in the vault root for `[!figure]`/`[!table]` labels on every build, so numbers always stay in sync. Keep labels unique across the main text and SI.
 
+The scan ignores anything that would make those numbers wrong:
+
+- **Backup copies** are skipped — a file whose name contains `backup`, `bak`, `old`, `orig`, `copy`, `alt` or `draft` (e.g. `02_maintext_backup.md`), or that ends in `~`. A stale copy of the SI left in the vault root would otherwise repeat its labels and silently override the live document.
+- **Fenced code blocks** are skipped, so example callouts in README.md and WRITING.md are not counted as real labels.
+- **Transcluded files** are counted in place, not twice: a file pulled in with `![[parts_list.md]]` contributes its figures and tables at the point of transclusion, so tables that follow it are numbered correctly, and it is not scanned again as a document of its own.
+
+If the same label is defined in two scanned files, the first one wins and the build prints a warning naming both.
+
 ### Mathematical Equations
 
 **Inline math** uses single dollar signs:

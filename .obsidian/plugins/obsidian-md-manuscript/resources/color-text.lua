@@ -38,8 +38,19 @@ local function make_colored_span(inlines, color)
   local r, g, b = hex_to_rgb(norm)
 
   if FORMAT:match('latex') or FORMAT:match('pdf') then
-    local text = pandoc.utils.stringify(inlines)
-    return pandoc.RawInline('latex', string.format('{\\color[RGB]{%d,%d,%d}%s}', r, g, b, text))
+    -- Wrap the inlines in a colour group instead of flattening them with
+    -- stringify: flattening dropped all inner formatting and turned
+    -- cross-references and citations into literal text, so an underscore in
+    -- a label (e.g. @Fig:microcontroller_wires) reached LaTeX unescaped and
+    -- aborted the build with "Missing $ inserted".
+    local out = {
+      pandoc.RawInline('latex', string.format('{\\color[RGB]{%d,%d,%d}', r, g, b))
+    }
+    for _, c in ipairs(inlines) do
+      table.insert(out, c)
+    end
+    table.insert(out, pandoc.RawInline('latex', '}'))
+    return out
   elseif FORMAT:match('docx') then
     local span = pandoc.Span(inlines)
     span.attributes['custom-style'] = nil
@@ -75,7 +86,15 @@ local function process_inlines(inlines)
         if FORMAT:match('latex') or FORMAT:match('pdf') or FORMAT:match('docx') then
           local colored = make_colored_span(content, color)
           if colored then
-            table.insert(result, colored)
+            -- make_colored_span returns a list of inlines for LaTeX/PDF and a
+            -- single Span for DOCX; splice either into the result.
+            if colored.t == nil then
+              for _, c in ipairs(colored) do
+                table.insert(result, c)
+              end
+            else
+              table.insert(result, colored)
+            end
           else
             for _, c in ipairs(content) do
               table.insert(result, c)

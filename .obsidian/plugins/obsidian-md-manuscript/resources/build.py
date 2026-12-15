@@ -31,6 +31,7 @@ PROFILES_DIR = SCRIPT_DIR / "profiles"
 BASE_PROFILE = SCRIPT_DIR / "profiles" / "_base.yaml"
 LUA_FILTER = SCRIPT_DIR / "pdf2png.lua"
 SI_HEADER = "_si_header.tex"
+SOUL_HEADER = "_soul_header.tex"
 EXPORT_DIR = "export"
 BUILD_CONFIG = ".build_config.json"
 DEFAULTS_CONFIG = ".defaults_config.json"
@@ -986,6 +987,27 @@ def resolve_citation_style(citation_style: str) -> Tuple[Optional[str], Optional
     return None, None
 
 
+def create_soul_header():
+    """Create a header allowing highlighted text to contain sub/superscripts.
+
+    Outside LuaTeX, pandoc renders ==highlighting== with soul's \\hl, which
+    re-scans its argument and fails on \\textsubscript / \\textsuperscript
+    with "Argument of \\textsubscript has an extra }". Registering both
+    commands with soul makes them safe inside \\hl, so a highlighted
+    "P<sub>lac</sub>" no longer aborts the build.
+    """
+    content = (
+        "\\ifLuaTeX\\else\n"
+        "\\@ifundefined{soulregister}{}{%\n"
+        "  \\soulregister{\\textsubscript}{1}%\n"
+        "  \\soulregister{\\textsuperscript}{1}%\n"
+        "}\n"
+        "\\fi\n"
+    )
+    with open(SOUL_HEADER, "w") as f:
+        f.write("\\makeatletter\n" + content + "\\makeatother\n")
+
+
 def create_si_header(pagenumbers: Optional[bool] = None):
     """Create the SI header file for LaTeX.
     
@@ -1795,6 +1817,11 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
             if csl_name:
                 print(f"   Using citation style: {csl_name}")
     
+    # Let ==highlighted== text contain sub- and superscripts
+    if fmt in ("pdf", "latex"):
+        create_soul_header()
+        cmd.append(f"--include-in-header={SOUL_HEADER}")
+
     # Add SI-specific options
     if is_si:
         if fmt in ("pdf", "latex"):
@@ -1867,6 +1894,8 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
             os.remove(external_labels_file)
         if Path(SI_HEADER).exists():
             os.remove(SI_HEADER)
+        if Path(SOUL_HEADER).exists():
+            os.remove(SOUL_HEADER)
         sys.exit(1)
     
     if fmt == "latex" and tex_mode == "body":
@@ -1885,6 +1914,8 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
             os.remove(f)
     if Path(SI_HEADER).exists():
         os.remove(SI_HEADER)
+    if Path(SOUL_HEADER).exists():
+        os.remove(SOUL_HEADER)
     
     print(f"   ✓ {output_file} created")
 

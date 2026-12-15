@@ -43,13 +43,31 @@ local function make_colored_span(inlines, color)
     -- cross-references and citations into literal text, so an underscore in
     -- a label (e.g. @Fig:microcontroller_wires) reached LaTeX unescaped and
     -- aborted the build with "Missing $ inserted".
-    local out = {
-      pandoc.RawInline('latex', string.format('{\\color[RGB]{%d,%d,%d}', r, g, b))
-    }
+    -- A space immediately after \color[RGB]{...} is swallowed by TeX, so
+    -- hoist leading and trailing spaces out of the colour group.
+    local body = {}
     for _, c in ipairs(inlines) do
+      table.insert(body, c)
+    end
+    local lead, trail = nil, nil
+    if body[1] and body[1].t == 'Space' then
+      lead = table.remove(body, 1)
+    end
+    if body[#body] and body[#body].t == 'Space' then
+      trail = table.remove(body)
+    end
+
+    local out = {}
+    if lead then table.insert(out, lead) end
+    table.insert(
+      out,
+      pandoc.RawInline('latex', string.format('{\\color[RGB]{%d,%d,%d}', r, g, b))
+    )
+    for _, c in ipairs(body) do
       table.insert(out, c)
     end
     table.insert(out, pandoc.RawInline('latex', '}'))
+    if trail then table.insert(out, trail) end
     return out
   elseif FORMAT:match('docx') then
     local span = pandoc.Span(inlines)

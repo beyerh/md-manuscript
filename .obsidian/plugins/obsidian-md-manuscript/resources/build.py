@@ -1031,23 +1031,51 @@ def create_si_header(pagenumbers: Optional[bool] = None):
         f.write(content)
 
 
-def convert_figures_to_png():
-    """Convert PDF figures to PNG using ImageMagick."""
+def convert_figures_for_docx(use_png: bool) -> str:
+    """Make Word-compatible copies of the PDF figures; return their extension.
+
+    Word cannot display PDF images. By default figures are converted to SVG,
+    which keeps them as vector graphics (Word 2016+ shows the SVG; pandoc adds
+    a PNG fallback for older readers). With use_png, or when pdftocairo is not
+    installed, they are rasterised to 300 dpi PNG with ImageMagick instead.
+    Searches figures/ recursively (e.g. figures/SI/) and skips copies that are
+    already newer than their PDF.
+    """
+    ext = "png" if use_png else "svg"
+    if ext == "svg" and not shutil.which("pdftocairo"):
+        print("   Warning: pdftocairo (poppler) not found; using PNG figures instead of vector SVG.")
+        ext = "png"
+    if ext == "png" and not shutil.which("magick"):
+        print("   Warning: ImageMagick ('magick') not found; figures will be missing in Word.")
+        return ext
+
     figures_dir = Path("figures")
-    if figures_dir.exists():
-        pdf_files = list(figures_dir.glob("*.pdf"))
-        if pdf_files:
-            print("   Converting PDF figures to PNG...")
-            for pdf_file in pdf_files:
-                try:
-                    png_file = pdf_file.with_suffix('.png')
-                    subprocess.run(
-                        ["magick", "-density", "300", str(pdf_file), str(png_file)],
-                        capture_output=True,
-                        check=False
-                    )
-                except Exception:
-                    pass
+    if not figures_dir.exists():
+        return ext
+    pdf_files = sorted(figures_dir.rglob("*.pdf"))
+    stale = [
+        p for p in pdf_files
+        if not p.with_suffix("." + ext).exists()
+        or p.with_suffix("." + ext).stat().st_mtime < p.stat().st_mtime
+    ]
+    if not stale:
+        return ext
+    print(f"   Converting {len(stale)} PDF figure(s) to {ext.upper()}...")
+    failed = []
+    for pdf_file in stale:
+        out_file = pdf_file.with_suffix("." + ext)
+        if ext == "svg":
+            cmd = ["pdftocairo", "-svg", "-f", "1", "-l", "1", str(pdf_file), str(out_file)]
+        else:
+            cmd = ["magick", "-density", "300", f"{pdf_file}[0]",
+                   "-background", "white", "-alpha", "remove", "-alpha", "off",
+                   str(out_file)]
+        result = subprocess.run(cmd, capture_output=True, check=False)
+        if result.returncode != 0 or not out_file.exists():
+            failed.append(str(pdf_file))
+    if failed:
+        print(f"   Warning: could not convert {len(failed)} figure(s): {', '.join(failed)}")
+    return ext
 
 
 def convert_figures_for_web(
@@ -1698,9 +1726,10 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
             with open(temp_merged, "w") as f:
                 f.write(nocite_header + original_content)
 
-    # Convert figures for DOCX
-    if fmt == "docx" and use_png:
-        convert_figures_to_png()
+    # Word cannot display PDF images: use SVG (vector) copies, or PNG with --png
+    docx_figure_ext = None
+    if fmt == "docx":
+        docx_figure_ext = convert_figures_for_docx(use_png)
     
     # Convert figures for flattened markdown (always copy to export for md format)
     if fmt == "md":
@@ -1831,6 +1860,17 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
                 "--metadata", 'tblPrefix=["Table","Tables"]',
                 f"--include-in-header={SI_HEADER}"
             ])
+        elif fmt == "docx":
+            # S-prefixed numbering in captions and references, matching the
+            # PDF's \thefigure / \thetable rewrite. The templates must come
+            # from a metadata file: pandoc-crossref reads $$...$$ as variables
+            # only when the value is parsed as Markdown, which -M does not do.
+            si_meta_file = f"_temp_si_meta_{output_name}.yaml"
+            with open(si_meta_file, "w") as f:
+                f.write("figureTemplate: $$figureTitle$$ S$$i$$$$titleDelim$$ $$t$$\n")
+                f.write("tableTemplate: $$tableTitle$$ S$$i$$$$titleDelim$$ $$t$$\n")
+                f.write("refIndexTemplate: S$$i$$$$suf$$\n")
+            cmd.extend(["--metadata-file", si_meta_file])
         elif fmt == "md":
             # For markdown, append metadata to the config file to ensure it overrides
             # profile defaults (CLI args might not correctly override list structures in defaults)
@@ -1843,6 +1883,7 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
     
     # Add lua filter for DOCX
     if fmt == "docx":
+        cmd.extend(["--metadata", f"docx-figure-ext:{docx_figure_ext}"])
         cmd.append(f"--lua-filter={LUA_FILTER}")
     
     # Add figure format metadata for flattened markdown
@@ -1892,6 +1933,8 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
                 os.remove(f)
         if 'external_labels_file' in locals() and Path(external_labels_file).exists():
             os.remove(external_labels_file)
+        if 'si_meta_file' in locals() and Path(si_meta_file).exists():
+            os.remove(si_meta_file)
         if Path(SI_HEADER).exists():
             os.remove(SI_HEADER)
         if Path(SOUL_HEADER).exists():
@@ -1908,6 +1951,8 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
         cleanup_files.append(labels_meta_file)
     if 'external_labels_file' in locals() and Path(external_labels_file).exists():
         cleanup_files.append(external_labels_file)
+    if 'si_meta_file' in locals() and Path(si_meta_file).exists():
+        cleanup_files.append(si_meta_file)
         
     for f in cleanup_files:
         if f and Path(f).exists():
@@ -1960,7 +2005,7 @@ def print_build_summary(config: Dict[str, Any]) -> None:
     fm_display = config.get('frontmatter_file') or 'None'
     print(box_row(f"Frontmatter:  {fm_display}"))
     if fmt == "docx":
-        print(box_row(f"PNG Convert:  {'Yes' if config['use_png'] else 'No'}"))
+        print(box_row(f"Figures:      {'PNG (raster)' if config['use_png'] else 'SVG (vector)'}"))
     print(box_row(f"SI Refs:      {'Yes' if config['include_si_refs'] else 'No'}"))
     if config.get('is_si'):
         print(box_row("SI Format:    Yes (S-prefixed figures/tables)"))
@@ -2404,7 +2449,7 @@ def interactive_menu() -> Dict[str, Any]:
             si_file = SUPPINFO if Path(SUPPINFO).exists() else None
     
     if fmt == "docx":
-        png_choice = input("│  Convert PDF figures to PNG? [y/N]: ").strip().lower()
+        png_choice = input("│  Convert figures to PNG instead of vector SVG? [y/N]: ").strip().lower()
         use_png = png_choice == 'y'
     
     # Figure format options for flattened markdown
@@ -2678,7 +2723,7 @@ Options:
   --margin-right=SIZE        Set right margin
   --lang=CODE                Set document language ({lang_list})
   --csl=STYLE                Use citation style (installed: {style_list})
-  --png                      Convert PDF figures to PNG (for DOCX)
+  --png                      DOCX: rasterise figures to PNG (default: vector SVG)
   --include-si-refs          Include SI citations in bibliography
   --si-file=FILE             SI file for reference extraction
   --si                       Apply SI formatting (S-prefixed figures/tables)

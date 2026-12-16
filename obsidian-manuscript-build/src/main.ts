@@ -1118,7 +1118,7 @@ class BuildModal extends Modal {
 		new Setting(this.pngContainer)
 			.setClass("manuscript-setting-compact")
 			.setName("Convert Figures to PNG")
-			.setDesc("Convert PDF figures to PNG for Word compatibility")
+			.setDesc("Rasterise figures to PNG. Off: figures stay vector (SVG, Word 2016+)")
 			.addToggle((toggle) => {
 				this.pngToggle = toggle;
 				toggle.setValue(this.config.usePng);

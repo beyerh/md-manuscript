@@ -292,6 +292,18 @@ local function style_table(tbl, opts)
       new_colspecs[i] = { cs[1], weights[i] * width_frac }
     end
     tbl.colspecs = new_colspecs
+  elseif not is_latex and tbl.colspecs and #tbl.colspecs > 0 then
+    -- Other formats (e.g. DOCX): pipe-table widths otherwise follow the
+    -- dash counts of the separator row, which squeezes short-header columns
+    -- to a few characters. columns= weights are not reused either: they are
+    -- tuned for the PDF's small table fonts (fontsize=), which Word does not
+    -- apply, so short tokens would break mid-word. Let the writer autofit
+    -- the columns to their content instead.
+    local new_colspecs = {}
+    for i, cs in ipairs(tbl.colspecs) do
+      new_colspecs[i] = { cs[1], pandoc.ColWidthDefault }
+    end
+    tbl.colspecs = new_colspecs
   end
 
   -- Collect LaTeX setup commands for begingroup wrapper

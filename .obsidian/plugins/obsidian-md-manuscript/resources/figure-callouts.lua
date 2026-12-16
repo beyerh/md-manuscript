@@ -264,6 +264,52 @@ local function resolve_caption_cites(inlines)
   return inlines
 end
 
+-- A caption that opens with a token like "C." or "xxx." is read by pandoc as
+-- a one-item ordered list ("C. elegans embryos ..." -> list starting at 3).
+-- Rebuild the caption inlines, restoring the list marker as text.
+local function to_roman(n)
+  local vals = {{1000,"m"},{900,"cm"},{500,"d"},{400,"cd"},{100,"c"},{90,"xc"},
+                {50,"l"},{40,"xl"},{10,"x"},{9,"ix"},{5,"v"},{4,"iv"},{1,"i"}}
+  local out = ""
+  for _, p in ipairs(vals) do
+    while n >= p[1] do out = out .. p[2]; n = n - p[1] end
+  end
+  return out
+end
+
+local function to_alpha(n)
+  local out = ""
+  while n > 0 do
+    local r = (n - 1) % 26
+    out = string.char(97 + r) .. out
+    n = (n - 1 - r) // 26
+  end
+  return out
+end
+
+local function list_marker_text(start, style, delim)
+  local s
+  if style == "LowerRoman" then s = to_roman(start)
+  elseif style == "UpperRoman" then s = to_roman(start):upper()
+  elseif style == "LowerAlpha" then s = to_alpha(start)
+  elseif style == "UpperAlpha" then s = to_alpha(start):upper()
+  else s = tostring(start) end
+  if delim == "OneParen" then return s .. ")"
+  elseif delim == "TwoParens" then return "(" .. s .. ")"
+  end
+  return s .. "."
+end
+
+local function caption_from_misparsed_list(blk)
+  if blk.t ~= "OrderedList" or #blk.content ~= 1 then return nil end
+  local item = blk.content[1]
+  if #item ~= 1 or (item[1].t ~= "Plain" and item[1].t ~= "Para") then return nil end
+  local attrs = blk.listAttributes
+  local inlines = { pandoc.Str(list_marker_text(attrs.start, attrs.style, attrs.delimiter)), pandoc.Space() }
+  for _, inl in ipairs(item[1].content) do table.insert(inlines, inl) end
+  return inlines
+end
+
 local function is_figure_callout(block)
   if block.t ~= "BlockQuote" or #block.content == 0 then return false end
   local first = block.content[1]
@@ -313,7 +359,10 @@ function BlockQuote(block)
   local found_image = false
 
   for _, blk in ipairs(block.content) do
-    if blk.t == "Para" or blk.t == "Plain" then
+    local restored = found_image and #caption_inlines == 0 and caption_from_misparsed_list(blk)
+    if restored then
+      caption_inlines = restored
+    elseif blk.t == "Para" or blk.t == "Plain" then
       local text = stringify(blk)
       if text:match("%[!figure%]") then
         label = text:match("#([%w%-_:]+)")
@@ -442,7 +491,14 @@ function BlockQuote(block)
     end
   end
 
-  return pandoc.Para{new_image}
+  -- Non-LaTeX output (e.g. DOCX): emit a real Figure element carrying the
+  -- label and caption, so pandoc-crossref can number it and resolve
+  -- @Fig: references, and the writer renders a visible caption.
+  if width_value then new_image.attr.attributes["width"] = width_value end
+  new_image.caption = {}
+  local fig_attr = pandoc.Attr(fig_id, {}, {})
+  local fig_caption = #caption_inlines > 0 and { pandoc.Plain(caption_inlines) } or {}
+  return pandoc.Figure({ pandoc.Plain{ new_image } }, fig_caption, fig_attr)
 end
 
 function Para(para) para.content = process_citation_spacing(para.content) return para end

@@ -201,7 +201,7 @@ The templates live in `resources/templater/` and look like this:
 **Reference in text:** `See **@Fig:yourfigurelabel**` → automatically becomes "See Figure 1"
 
 **Tips:**
-- Use PDF figures when possible (automatically converted to PNG for Word if needed)
+- Use PDF figures when possible. For Word they are converted automatically: to SVG by default, which stays vector (Word 2016+), or to PNG with the "Convert Figures to PNG" option. Photo-heavy figures make much larger Word files as SVG, so prefer PNG for those.
 - Keep figures in the `figures/` folder
 - The options (width, align) are optional - defaults work fine and you can delete them if you want
 

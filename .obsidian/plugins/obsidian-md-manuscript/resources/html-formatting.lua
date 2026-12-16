@@ -84,10 +84,45 @@ local function process_block(block)
   return block
 end
 
+-- Line breaks written as LaTeX (\newline, \\) or HTML (<br>) are raw markup
+-- that non-LaTeX writers such as DOCX drop silently, running the two lines
+-- together. Turn them into real line breaks there; LaTeX output is untouched.
+local function RawInline(el)
+  if FORMAT:match('latex') or FORMAT:match('pdf') or FORMAT:match('beamer') then
+    return nil
+  end
+  if el.format == 'latex' or el.format == 'tex' then
+    local text = el.text:gsub('^%s+', ''):gsub('%s+$', '')
+    if text == '\\newline' or text == '\\\\' then return pandoc.LineBreak() end
+    -- \newpage with no blank line around it is parsed as inline markup
+    if FORMAT:match('docx') and (text == '\\newpage' or text == '\\clearpage' or text == '\\pagebreak') then
+      return pandoc.RawInline('openxml', '<w:r><w:br w:type="page"/></w:r>')
+    end
+  elseif el.format == 'html' then
+    if el.text:lower():match('^<br%s*/?>$') then return pandoc.LineBreak() end
+  end
+  return nil
+end
+
+-- Page breaks written as LaTeX (\newpage, \clearpage, \pagebreak) are dropped
+-- by the DOCX writer. Emit a Word page break instead.
+local PAGE_BREAK_CMDS = { ["\\newpage"] = true, ["\\clearpage"] = true, ["\\pagebreak"] = true }
+
+local function RawBlock(el)
+  if not FORMAT:match('docx') then return nil end
+  if el.format ~= 'latex' and el.format ~= 'tex' then return nil end
+  local text = el.text:gsub('^%s+', ''):gsub('%s+$', '')
+  if PAGE_BREAK_CMDS[text] then
+    return pandoc.RawBlock('openxml', '<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
+  end
+  return nil
+end
+
 return {
   {
     Para = process_block,
     Plain = process_block,
     Header = process_block,
-  }
+  },
+  { RawInline = RawInline, RawBlock = RawBlock },
 }

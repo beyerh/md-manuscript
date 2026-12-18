@@ -6,11 +6,9 @@ figures/*.png
 !figures/profile.png
 
 # Temporary build files
-_temp_merged.md
-_temp_si_merged.md
-_temp_main_merged.md
-_temp_config.yaml
+_temp_*
 _si_header.tex
+_soul_header.tex
 
 # Build configuration (user-specific)
 .build_config.json
@@ -18,6 +16,10 @@ _si_header.tex
 
 # Pandoc cache (if created)
 .pandoc/
+
+# Python bytecode (the build script is imported by the test suite)
+__pycache__/
+*.pyc
 
 # OS files
 .DS_Store

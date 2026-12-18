@@ -30,16 +30,44 @@ interface ManuscriptBuildSettings {
 	defaultCaptionStyle: string;
 	showNotifications: boolean;
 	autoOpenExport: boolean;
+	allowUnresolvedRefs: boolean;
 }
 
+/**
+ * Which documents a build covers.
+ *
+ * "both" | "main" | "si" build the manuscript's declared document set, so
+ * supplementary numbering and cross-document references follow from the
+ * declaration instead of from a switch the user has to remember. "file"
+ * builds one arbitrary Markdown file, for drafts and one-off documents.
+ */
+type BuildScope = "both" | "main" | "si" | "file";
+
+/**
+ * The documents a manuscript is made of, declared once in .manuscript.json
+ * and stored with the manuscript rather than in the last-used build settings.
+ */
+interface DocumentSet {
+	frontmatter: string | null;
+	maintext: string | null;
+	si: string | null;
+	siFrontmatter: string | null;
+}
+
+const EMPTY_DOCUMENT_SET: DocumentSet = {
+	frontmatter: null,
+	maintext: null,
+	si: null,
+	siFrontmatter: null,
+};
+
 interface BuildConfig {
+	scope: BuildScope;
 	sourceFile: string;
 	frontmatterFile: string | null;
 	profile: string;
 	usePng: boolean;
 	includeSiRefs: boolean;
-	siFile: string | null;
-	isSi: boolean;
 	texMode: "" | "source" | "portable" | "body";
 	font: string;
 	fontSize: string;
@@ -85,6 +113,7 @@ const DEFAULT_SETTINGS: ManuscriptBuildSettings = {
 	defaultVisualizeCaptions: false,
 	defaultCaptionStyle: "plain",
 	showNotifications: true,
+	allowUnresolvedRefs: false,
 	autoOpenExport: false,
 };
 
@@ -488,15 +517,53 @@ export default class ManuscriptBuildPlugin extends Plugin {
 		return "General";
 	}
 
+	/** Read the manuscript's declared document set from .manuscript.json. */
+	loadDocumentSet(): DocumentSet {
+		try {
+			const fs = require("fs");
+			const setPath = path.join(this.getVaultPath(), ".manuscript.json");
+			if (fs.existsSync(setPath)) {
+				const data = JSON.parse(fs.readFileSync(setPath, "utf8"));
+				return {
+					frontmatter: data.frontmatter || null,
+					maintext: data.maintext || null,
+					si: data.si || null,
+					siFrontmatter: data.si_frontmatter || null,
+				};
+			}
+		} catch (e) {
+			console.error("Failed to read .manuscript.json:", e);
+		}
+		return { ...EMPTY_DOCUMENT_SET };
+	}
+
+	/** Write the declared document set, so the build script can derive from it. */
+	saveDocumentSet(set: DocumentSet) {
+		try {
+			const fs = require("fs");
+			const setPath = path.join(this.getVaultPath(), ".manuscript.json");
+			const data = {
+				version: 1,
+				frontmatter: set.frontmatter,
+				maintext: set.maintext,
+				si: set.si,
+				si_frontmatter: set.siFrontmatter,
+			};
+			fs.writeFileSync(setPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+		} catch (e) {
+			console.error("Failed to write .manuscript.json:", e);
+			new Notice("Could not save the document set (.manuscript.json)");
+		}
+	}
+
 	async buildWithDefaults(sourceFile: string) {
 		const config: BuildConfig = {
+			scope: "file",
 			sourceFile,
 			frontmatterFile: null,
 			profile: this.settings.defaultProfile,
 			usePng: false,
 			includeSiRefs: false,
-			siFile: null,
-			isSi: false,
 			texMode: "",
 			font: this.settings.defaultFont,
 			fontSize: this.settings.defaultFontSize,
@@ -530,13 +597,14 @@ export default class ManuscriptBuildPlugin extends Plugin {
 				const content = fs.readFileSync(configPath, "utf8");
 				const data = JSON.parse(content);
 				return {
+					// Builds saved before document sets existed named a single
+					// file; they reopen as a single-file build.
+					scope: (data.scope as BuildScope) || "file",
 					sourceFile: data.source_file || "",
 					frontmatterFile: data.frontmatter_file || null,
 					profile: data.profile || this.settings.defaultProfile,
 					usePng: data.use_png || false,
 					includeSiRefs: data.include_si_refs || false,
-					siFile: data.si_file || null,
-					isSi: data.is_si || false,
 					texMode: (data.tex_mode as BuildConfig["texMode"]) || (data.output_tex ? "portable" : ""),
 					font: data.font !== undefined ? data.font : this.settings.defaultFont,
 					fontSize: data.fontsize || this.settings.defaultFontSize,
@@ -570,13 +638,12 @@ export default class ManuscriptBuildPlugin extends Plugin {
 		const fs = require("fs");
 		const configPath = path.join(this.getVaultPath(), ".build_config.json");
 		const data = {
-			source_file: config.sourceFile,
-			frontmatter_file: config.frontmatterFile,
+			scope: config.scope === "file" ? null : config.scope,
+			source_file: config.scope === "file" ? config.sourceFile : null,
+			frontmatter_file: config.scope === "file" ? config.frontmatterFile : null,
 			profile: config.profile,
 			use_png: config.usePng,
 			include_si_refs: config.includeSiRefs,
-			si_file: config.siFile,
-			is_si: config.isSi,
 			tex_mode: config.texMode || null,
 			font: config.font || null,
 			fontsize: config.fontSize,
@@ -606,18 +673,33 @@ export default class ManuscriptBuildPlugin extends Plugin {
 		}
 	}
 
+	/** What this build is called in notices and the output window. */
+	private describeBuild(config: BuildConfig): string {
+		switch (config.scope) {
+			case "both":
+				return "main text + supplementary information";
+			case "main":
+				return "main text";
+			case "si":
+				return "supplementary information";
+			default:
+				return config.sourceFile;
+		}
+	}
+
 	executeBuild(config: BuildConfig) {
 		// Save config immediately so settings are preserved
 		this.saveBuildConfig(config);
 
 		const vaultPath = this.getVaultPath();
 		const args = this.buildCommandArgs(config);
+		const label = this.describeBuild(config);
 
 		if (this.settings.showNotifications) {
-			new Notice(`Building ${config.sourceFile}...`);
+			new Notice(`Building ${label}...`);
 		}
 
-		const outputModal = new BuildOutputModal(this.app, config.sourceFile);
+		const outputModal = new BuildOutputModal(this.app, label);
 		outputModal.open();
 
 		this.buildProcess = spawn(this.settings.pythonPath, args, {
@@ -670,10 +752,15 @@ export default class ManuscriptBuildPlugin extends Plugin {
 		const scriptPath = this.getBuildScriptPath();
 		const args = [scriptPath];
 
-		args.push(`--source=${config.sourceFile}`);
-
-		if (config.frontmatterFile) {
-			args.push(`--frontmatter=${config.frontmatterFile}`);
+		if (config.scope === "file") {
+			args.push(`--source=${config.sourceFile}`);
+			if (config.frontmatterFile) {
+				args.push(`--frontmatter=${config.frontmatterFile}`);
+			}
+		} else {
+			// The declared document set supplies the documents, their
+			// frontmatter and their figure/table numbering.
+			args.push(`--scope=${config.scope}`);
 		}
 
 		args.push(`--profile=${config.profile}`);
@@ -683,14 +770,12 @@ export default class ManuscriptBuildPlugin extends Plugin {
 		}
 
 		if (config.includeSiRefs) {
+			// The SI file itself comes from the declared document set.
 			args.push("--include-si-refs");
-			if (config.siFile) {
-				args.push(`--si-file=${config.siFile}`);
-			}
 		}
 
-		if (config.isSi) {
-			args.push("--si");
+		if (this.settings.allowUnresolvedRefs) {
+			args.push("--allow-unresolved-refs");
 		}
 
 		if (config.texMode === "source") {
@@ -862,9 +947,13 @@ class BuildModal extends Modal {
 	private marginRightInput: any;
 	private citationDropdown: DropdownComponent;
 	private siRefsToggle: ToggleComponent;
-	private siFileButton: ButtonComponent;
-	private siFileContainer: HTMLElement;
-	private isSiToggle: ToggleComponent;
+	private scopeDropdown: DropdownComponent;
+	private maintextButton: ButtonComponent;
+	private siButton: ButtonComponent;
+	private siFrontmatterButton: ButtonComponent;
+	private fileFrontmatterButton: ButtonComponent;
+	private documentSetContainer: HTMLElement;
+	private singleFileContainer: HTMLElement;
 	private pngToggle: ToggleComponent;
 	private pngContainer: HTMLElement;
 	private latexModeContainer: HTMLElement;
@@ -879,24 +968,25 @@ class BuildModal extends Modal {
 	private citationsSection: HTMLElement;
 	private showAllFiles: boolean = false;
 	private allFiles: string[] = [];
+	private documentSet: DocumentSet;
 
 	constructor(app: App, plugin: ManuscriptBuildPlugin, lastConfig: BuildConfig | null = null) {
 		super(app);
 		this.plugin = plugin;
 		this.lastConfig = lastConfig;
-		
+		this.documentSet = plugin.loadDocumentSet();
+
 		// Use last config if available, otherwise fall back to plugin defaults
 		if (lastConfig) {
 			this.config = { ...lastConfig };
 		} else {
 			this.config = {
+				scope: "both",
 				sourceFile: "",
 				frontmatterFile: null,
 				profile: plugin.settings.defaultProfile,
 				usePng: false,
 				includeSiRefs: false,
-				siFile: null,
-				isSi: false,
 				texMode: "",
 				font: plugin.settings.defaultFont,
 				fontSize: plugin.settings.defaultFontSize,
@@ -934,8 +1024,22 @@ class BuildModal extends Modal {
 		};
 
 		update(this.sourceButton, this.config.sourceFile);
-		update(this.frontmatterButton, this.config.frontmatterFile, true);
-		update(this.siFileButton, this.config.siFile, true);
+		update(this.frontmatterButton, this.documentSet.frontmatter, true);
+		update(this.maintextButton, this.documentSet.maintext);
+		update(this.siButton, this.documentSet.si, true);
+		update(this.siFrontmatterButton, this.documentSet.siFrontmatter, true);
+		update(this.fileFrontmatterButton, this.config.frontmatterFile, true);
+	}
+
+	/** Show the controls that belong to the chosen build scope. */
+	private updateScopeVisibility() {
+		const singleFile = this.config.scope === "file";
+		if (this.documentSetContainer) {
+			this.documentSetContainer.style.display = singleFile ? "none" : "block";
+		}
+		if (this.singleFileContainer) {
+			this.singleFileContainer.style.display = singleFile ? "block" : "none";
+		}
 	}
 
 	onOpen() {
@@ -951,39 +1055,33 @@ class BuildModal extends Modal {
 
 		// Initialize defaults if needed
 		if (mdFiles.length > 0) {
-			// Source File Default
+			// Document set: on a manuscript that has never declared one, guess
+			// from the filenames, the way the dialog used to. The guess is only
+			// a starting point -- it is written to .manuscript.json on build,
+			// and from then on the declaration is what counts.
+			if (!this.documentSet.maintext) {
+				this.documentSet.maintext =
+					mdFiles.find((f) => f.includes("maintext")) || mdFiles[0];
+			}
+			if (!this.documentSet.si) {
+				this.documentSet.si = mdFiles.find((f) => f.includes("supp")) || null;
+			}
+			if (!this.documentSet.frontmatter) {
+				this.documentSet.frontmatter =
+					mdFiles.find((f) => f.includes("frontmatter")) || null;
+			}
+
+			// Single-file builds keep naming their own source
 			if (this.lastConfig?.sourceFile && mdFiles.includes(this.lastConfig.sourceFile)) {
 				this.config.sourceFile = this.lastConfig.sourceFile;
 			} else if (!this.config.sourceFile || !mdFiles.includes(this.config.sourceFile)) {
-				const maintext = mdFiles.find((f) => f.includes("maintext"));
-				this.config.sourceFile = maintext || mdFiles[0];
+				this.config.sourceFile = this.documentSet.maintext || mdFiles[0];
 			}
+		}
 
-			// Frontmatter Default
-			if (this.lastConfig && this.lastConfig.frontmatterFile !== undefined) {
-				this.config.frontmatterFile = this.lastConfig.frontmatterFile;
-			} else if (this.config.frontmatterFile && mdFiles.includes(this.config.frontmatterFile)) {
-				// Keep current
-			} else {
-				const frontmatter = mdFiles.find((f) => f.includes("frontmatter"));
-				if (frontmatter) {
-					this.config.frontmatterFile = frontmatter;
-				}
-			}
-
-			// SI File Default
-			if (this.lastConfig?.siFile && mdFiles.includes(this.lastConfig.siFile)) {
-				this.config.siFile = this.lastConfig.siFile;
-			} else if (this.config.siFile && mdFiles.includes(this.config.siFile)) {
-				// Keep current
-			} else {
-				const siFile = mdFiles.find((f) => f.includes("supp"));
-				if (siFile) {
-					this.config.siFile = siFile;
-				} else if (mdFiles.length > 0) {
-					this.config.siFile = mdFiles[0];
-				}
-			}
+		// A manuscript with no SI cannot be built as "both" or "si"
+		if (!this.documentSet.si && (this.config.scope === "both" || this.config.scope === "si")) {
+			this.config.scope = "main";
 		}
 
 		// ─────────────────────────────────────────────────────────────────────
@@ -1003,36 +1101,134 @@ class BuildModal extends Modal {
 				});
 			});
 
-		// Source file
+		// What to build. The manuscript's documents are declared once, below;
+		// this chooses which of them this build covers.
 		new Setting(contentEl)
-			.setName("Source File")
-			.setDesc("The main document to build")
-			.addButton((btn) => {
-				this.sourceButton = btn;
-				btn.onClick(() => {
-					const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter(f => !f.includes("/"));
-					new FileSuggestModal(this.app, visibleFiles, (file) => {
-						this.config.sourceFile = file;
-						this.updateFileSelectors();
-					}).open();
+			.setName("Build")
+			.setDesc("Which documents of this manuscript to build")
+			.addDropdown((dropdown) => {
+				this.scopeDropdown = dropdown;
+				dropdown.addOption("both", "Whole manuscript (main text + SI)");
+				dropdown.addOption("main", "Main text only");
+				dropdown.addOption("si", "Supplementary information only");
+				dropdown.addOption("file", "Single file...");
+				dropdown.setValue(this.config.scope);
+				dropdown.onChange((value) => {
+					this.config.scope = value as BuildScope;
+					this.updateScopeVisibility();
 				});
 			});
 
-		// Frontmatter file
-		new Setting(contentEl)
+		// ── The manuscript's document set (written to .manuscript.json) ──
+		this.documentSetContainer = contentEl.createDiv();
+
+		const pickFile = (
+			allowNone: boolean,
+			apply: (file: string | null) => void,
+			shortcuts: Record<string, () => string | null> = {},
+		) => {
+			const visibleFiles = this.showAllFiles
+				? this.allFiles
+				: this.allFiles.filter((f) => !f.includes("/"));
+			const options = [
+				...(allowNone ? ["None"] : []),
+				...Object.keys(shortcuts),
+				...visibleFiles,
+			];
+			new FileSuggestModal(this.app, options, (choice) => {
+				// A shortcut resolves to a real filename straight away, so the
+				// button shows the file that will actually be used rather than
+				// a label that could drift out of date.
+				if (choice in shortcuts) {
+					apply(shortcuts[choice]());
+				} else {
+					apply(choice === "None" ? null : choice);
+				}
+				this.updateFileSelectors();
+			}).open();
+		};
+
+		new Setting(this.documentSetContainer)
+			.setName("Main Text")
+			.setDesc("The manuscript's main document")
+			.addButton((btn) => {
+				this.maintextButton = btn;
+				btn.onClick(() => pickFile(false, (file) => {
+					this.documentSet.maintext = file;
+				}));
+			});
+
+		new Setting(this.documentSetContainer)
+			.setName("Frontmatter")
+			.setDesc("Optional file prepended to the main text (title, authors, etc.)")
+			.addButton((btn) => {
+				this.frontmatterButton = btn;
+				btn.onClick(() => pickFile(true, (file) => {
+					this.documentSet.frontmatter = file;
+				}));
+			});
+
+		new Setting(this.documentSetContainer)
+			.setName("Supplementary Information")
+			.setDesc("Figures and tables here are numbered S1, S2, ...")
+			.addButton((btn) => {
+				this.siButton = btn;
+				btn.onClick(() => pickFile(true, (file) => {
+					this.documentSet.si = file;
+					if (!file && (this.config.scope === "both" || this.config.scope === "si")) {
+						this.config.scope = "main";
+						this.scopeDropdown?.setValue("main");
+						this.updateScopeVisibility();
+					}
+				}));
+			});
+
+		new Setting(this.documentSetContainer)
+			.setName("SI Frontmatter")
+			.setDesc(
+				"Optional file prepended to the supplementary information. " +
+				"Pick the main text's frontmatter to reuse the same title page, " +
+				"or a separate file for an SI-specific one."
+			)
+			.addButton((btn) => {
+				this.siFrontmatterButton = btn;
+				btn.onClick(() =>
+					pickFile(
+						true,
+						(file) => {
+							this.documentSet.siFrontmatter = file;
+						},
+						{
+							"Same as main text": () => this.documentSet.frontmatter,
+						},
+					)
+				);
+			});
+
+		// ── Single-file builds (drafts, chapters, anything outside the set) ──
+		this.singleFileContainer = contentEl.createDiv();
+
+		new Setting(this.singleFileContainer)
+			.setName("Source File")
+			.setDesc("The document to build")
+			.addButton((btn) => {
+				this.sourceButton = btn;
+				btn.onClick(() => pickFile(false, (file) => {
+					this.config.sourceFile = file || "";
+				}));
+			});
+
+		new Setting(this.singleFileContainer)
 			.setName("Frontmatter")
 			.setDesc("Optional file to prepend (title, authors, etc.)")
 			.addButton((btn) => {
-				this.frontmatterButton = btn;
-				btn.onClick(() => {
-					const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter(f => !f.includes("/"));
-					const options = ["None", ...visibleFiles];
-					new FileSuggestModal(this.app, options, (file) => {
-						this.config.frontmatterFile = file === "None" ? null : file;
-						this.updateFileSelectors();
-					}).open();
-				});
+				this.fileFrontmatterButton = btn;
+				btn.onClick(() => pickFile(true, (file) => {
+					this.config.frontmatterFile = file;
+				}));
 			});
+
+		this.updateScopeVisibility();
 
 		// ─────────────────────────────────────────────────────────────────────
 		// Output Section
@@ -1463,50 +1659,18 @@ class BuildModal extends Modal {
 
 		const siGrid = contentEl.createDiv({ cls: "manuscript-settings-grid" });
 
-		// Include SI refs
+		// Whether the main text's bibliography also lists the SI's citations.
+		// Which file the SI is comes from the document set above, and
+		// S-prefixed numbering follows from it, so neither is asked for here.
 		new Setting(siGrid)
 			.setClass("manuscript-setting-compact")
 			.setName("Include SI References")
-			.setDesc("Add SI citations to main bib")
+			.setDesc("List the SI's citations in the main bibliography")
 			.addToggle((toggle) => {
 				this.siRefsToggle = toggle;
 				toggle.setValue(this.config.includeSiRefs);
 				toggle.onChange((value) => {
 					this.config.includeSiRefs = value;
-					this.siFileContainer.style.display = value ? "block" : "none";
-				});
-			});
-
-		// SI file selection
-		this.siFileContainer = siGrid.createDiv();
-		new Setting(this.siFileContainer)
-			.setClass("manuscript-setting-compact")
-			.setName("SI File")
-			.setDesc("File containing SI references")
-			.addButton((btn) => {
-				this.siFileButton = btn;
-				btn.onClick(() => {
-					const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter(f => !f.includes("/"));
-					const options = ["None", ...visibleFiles];
-					new FileSuggestModal(this.app, options, (file) => {
-						this.config.siFile = file === "None" ? null : file;
-						this.updateFileSelectors();
-					}).open();
-				});
-			});
-		// Show SI file container if SI refs is enabled
-		this.siFileContainer.style.display = this.config.includeSiRefs ? "block" : "none";
-
-		// SI formatting toggle
-		new Setting(siGrid)
-			.setClass("manuscript-setting-compact")
-			.setName("SI Formatting")
-			.setDesc("S-prefixed figures/tables")
-			.addToggle((toggle) => {
-				this.isSiToggle = toggle;
-				toggle.setValue(this.config.isSi);
-				toggle.onChange((value) => {
-					this.config.isSi = value;
 				});
 			});
 
@@ -1531,9 +1695,22 @@ class BuildModal extends Modal {
 			.setButtonText("Build")
 			.setCta()
 			.onClick(() => {
-				if (!this.config.sourceFile) {
-					new Notice("Please select a source file");
-					return;
+				if (this.config.scope === "file") {
+					if (!this.config.sourceFile) {
+						new Notice("Please select a source file");
+						return;
+					}
+				} else {
+					if (!this.documentSet.maintext) {
+						new Notice("Please select the main text");
+						return;
+					}
+					if (!this.documentSet.si && this.config.scope !== "main") {
+						new Notice("Please select the supplementary information, or build the main text only");
+						return;
+					}
+					// The declaration is what later builds derive from
+					this.plugin.saveDocumentSet(this.documentSet);
 				}
 				this.close();
 				this.plugin.executeBuild(this.config);
@@ -1562,7 +1739,6 @@ class BuildModal extends Modal {
 		this.config.language = "";
 		this.config.usePng = false;
 		this.config.includeSiRefs = false;
-		this.config.isSi = false;
 		this.config.texMode = "";
 		this.config.figureFormat = "png";
 		this.config.figureBackground = "white";
@@ -1576,17 +1752,22 @@ class BuildModal extends Modal {
 		this.config.captionStyle = settings.defaultCaptionStyle;
 		this.config.digitalGarden = false;
 
-		// Reset source file to sensible default
-		const maintext = mdFiles.find((f) => f.includes("maintext"));
-		this.config.sourceFile = maintext || mdFiles[0] || "";
-		
-		// Reset frontmatter to sensible default
-		const frontmatter = mdFiles.find((f) => f.includes("frontmatter"));
-		this.config.frontmatterFile = frontmatter || null;
+		// Reset the document set to what the filenames suggest. It is only
+		// written back to .manuscript.json when a build is started.
+		const maintext = mdFiles.find((f) => f.includes("maintext")) || mdFiles[0] || null;
+		this.documentSet = {
+			maintext,
+			si: mdFiles.find((f) => f.includes("supp")) || null,
+			frontmatter: mdFiles.find((f) => f.includes("frontmatter")) || null,
+			siFrontmatter: null,
+		};
+		this.config.scope = this.documentSet.si ? "both" : "main";
+		this.scopeDropdown?.setValue(this.config.scope);
+		this.updateScopeVisibility();
 
-		// Reset SI file to sensible default
-		const siFile = mdFiles.find((f) => f.includes("supp"));
-		this.config.siFile = siFile || mdFiles[0] || null;
+		// Single-file builds fall back to the main text
+		this.config.sourceFile = maintext || "";
+		this.config.frontmatterFile = this.documentSet.frontmatter;
 
 		// Update UI components
 		let currentFormat = this.config.profile.startsWith("docx") ? "docx" : "pdf";
@@ -1615,7 +1796,6 @@ class BuildModal extends Modal {
 		this.citationDropdown?.setValue(this.config.citationStyle);
 		this.pngToggle?.setValue(this.config.usePng);
 		this.siRefsToggle?.setValue(this.config.includeSiRefs);
-		this.isSiToggle?.setValue(this.config.isSi);
 		this.figureFormatDropdown?.setValue(this.config.figureFormat);
 		this.figureBackgroundDropdown?.setValue(this.config.figureBackground);
 		this.visualizeCaptionsToggle?.setValue(this.config.visualizeCaptions);
@@ -1624,7 +1804,6 @@ class BuildModal extends Modal {
 
 		// Update visibility
 		this.updateFormatOptions(currentFormat);
-		this.siFileContainer.style.display = "none";
 		if (this.figureBackgroundContainer) {
 			this.figureBackgroundContainer.style.display = "block";
 		}
@@ -1971,6 +2150,20 @@ class ManuscriptBuildSettingTab extends PluginSettingTab {
 		// Behavior Settings
 		// ─────────────────────────────────────────────────────────────────────
 		containerEl.createEl("h3", { text: "Behavior", cls: "setting-section-header" });
+
+		new Setting(containerEl)
+			.setName("Allow Unresolved References")
+			.setDesc(
+				"Build even when a @Fig:/@Tbl: reference matches no figure or table. " +
+				"Off (recommended): the build stops and names the reference, instead of " +
+				"writing '\u00bflabel?' into the finished document."
+			)
+			.addToggle((toggle) =>
+				toggle.setValue(this.plugin.settings.allowUnresolvedRefs).onChange(async (value) => {
+					this.plugin.settings.allowUnresolvedRefs = value;
+					await this.plugin.saveSettings();
+				})
+			);
 
 		new Setting(containerEl)
 			.setName("Show Notifications")

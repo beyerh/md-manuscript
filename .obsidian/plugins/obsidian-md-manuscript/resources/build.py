@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Manuscript Build System - Professional Cross-Platform Build Tool
-Usage: python build.py [--last] [--profile NAME] [--list] [--source=FILE] [--frontmatter=FILE] [--png] [--si]
+Usage: python build.py [--last] [--profile NAME] [--list] [--scope=both|main|si]
+                       [--source=FILE] [--frontmatter=FILE] [--png]
 """
 
 import subprocess
@@ -17,16 +18,14 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Tuple, Set
 
 # --- Configuration ---
 # Determine script location for relative resource loading
 SCRIPT_DIR = Path(__file__).parent.resolve()
 
-FRONTMATTER = "00_frontmatter.md"
-MAINTEXT = "01_maintext.md"
-SUPPINFO = "02_supp_info.md"
 PROFILES_DIR = SCRIPT_DIR / "profiles"
 BASE_PROFILE = SCRIPT_DIR / "profiles" / "_base.yaml"
 LUA_FILTER = SCRIPT_DIR / "pdf2png.lua"
@@ -35,6 +34,7 @@ SOUL_HEADER = "_soul_header.tex"
 EXPORT_DIR = "export"
 BUILD_CONFIG = ".build_config.json"
 DEFAULTS_CONFIG = ".defaults_config.json"
+PROJECT_CONFIG = ".manuscript.json"
 CITATION_STYLES_DIR = SCRIPT_DIR / "citation_styles"
 
 # Default settings when nothing is configured
@@ -377,6 +377,115 @@ def load_last_config() -> Optional[Dict[str, Any]]:
         except Exception:
             pass
     return None
+
+
+# --- Project document set -------------------------------------------------
+#
+# A manuscript is a *set* of documents (frontmatter, main text, supplementary
+# information), not a loose pile of Markdown files. The set is declared once,
+# in .manuscript.json, and travels with the manuscript.
+#
+# Declaring it removes guesswork that used to be unavoidable:
+#   * whether a document is the SI (and therefore needs S-prefixed numbers)
+#     is read from the declaration instead of a flag the user must remember;
+#   * cross-document figure/table numbers are collected from the declared
+#     members only, so a stale copy of a document lying in the vault root can
+#     no longer contribute labels, whatever it is called.
+
+PROJECT_KEYS = ("frontmatter", "maintext", "si", "si_frontmatter")
+
+
+def load_project() -> Dict[str, Optional[str]]:
+    """Load the declared document set from .manuscript.json.
+
+    Returns an empty dict when the project has no declaration, in which case
+    callers fall back to the single-file behaviour (``--source=FILE``).
+    """
+    path = Path(PROJECT_CONFIG)
+    if not path.exists():
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"   Warning: could not read {PROJECT_CONFIG} ({e}); ignoring it.")
+        return {}
+    if not isinstance(data, dict):
+        print(f"   Warning: {PROJECT_CONFIG} is not an object; ignoring it.")
+        return {}
+
+    project: Dict[str, Optional[str]] = {}
+    for key in PROJECT_KEYS:
+        value = data.get(key)
+        project[key] = value if isinstance(value, str) and value.strip() else None
+
+    missing = [
+        f"{key} -> {project[key]}"
+        for key in PROJECT_KEYS
+        if project[key] and not Path(project[key]).exists()
+    ]
+    if missing:
+        print(f"   Warning: {PROJECT_CONFIG} points at missing file(s): {', '.join(missing)}")
+    return project
+
+
+def save_project(project: Dict[str, Optional[str]]) -> None:
+    """Write the declared document set to .manuscript.json."""
+    payload = {"version": 1}
+    payload.update({key: project.get(key) for key in PROJECT_KEYS})
+    with open(PROJECT_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+
+
+def _same_file(a: Optional[str], b: Optional[str]) -> bool:
+    """Compare two paths as the filesystem sees them."""
+    if not a or not b:
+        return False
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except Exception:
+        return str(a) == str(b)
+
+
+def project_members(project: Dict[str, Optional[str]]) -> List[str]:
+    """The documents that carry figure/table labels: main text and SI.
+
+    Frontmatter files hold no callouts of their own and are merged into the
+    document they belong to, so they are not members in their own right.
+    """
+    members: List[str] = []
+    for key in ("maintext", "si"):
+        value = project.get(key)
+        if value and Path(value).exists():
+            members.append(value)
+    return members
+
+
+def resolve_document_set(config: Dict[str, Any], project: Dict[str, Optional[str]]) -> None:
+    """Derive SI-related settings from the declared document set.
+
+    ``is_si`` and ``si_file`` are not independent facts: both follow from
+    which declared document is being built. An explicit ``--si`` / ``--no-si``
+    on the command line still wins, so a one-off build can override the
+    declaration.
+    """
+    if not project:
+        return
+
+    source = config.get("source_file")
+    if config.get("is_si") is None:
+        if _same_file(source, project.get("si")):
+            config["is_si"] = True
+        elif _same_file(source, project.get("maintext")):
+            config["is_si"] = False
+        else:
+            config["is_si"] = False
+
+    # The SI is named once, in the declaration; --si-file= is no longer needed
+    # to pull SI citations into the main bibliography.
+    if config.get("include_si_refs") and not config.get("si_file"):
+        config["si_file"] = project.get("si")
 
 
 def load_defaults() -> Dict[str, Any]:
@@ -1171,9 +1280,18 @@ def list_markdown_files() -> List[str]:
 
 
 def extract_si_citations(si_file: Optional[str] = None) -> str:
-    """Extract literature citations from SI file, excluding cross-references."""
-    si_path = Path(si_file) if si_file else Path(SUPPINFO)
+    """Extract literature citations from the SI, excluding cross-references.
+
+    ``si_file`` comes from the declared document set (or ``--si-file=``); there
+    is no guess at a conventional filename, because quietly finding nothing is
+    worse than saying so.
+    """
+    if not si_file:
+        print("   Warning: no SI document is declared, so no SI citations were added.")
+        return ""
+    si_path = Path(si_file)
     if not si_path.exists():
+        print(f"   Warning: SI document not found: {si_file}")
         return ""
     
     with open(si_path, "r") as f:
@@ -1186,18 +1304,10 @@ def extract_si_citations(si_file: Optional[str] = None) -> str:
     return "; ".join(sorted(filtered))
 
 
-# Filenames that look like a backup or duplicate of a real document. These
-# repeat the labels of the document they were copied from, so they must not
-# contribute cross-document numbers -- otherwise a stale copy silently
-# overrides the live document and references point at the wrong figure.
-BACKUP_NAME_RE = re.compile(
-    r"(?:^~|~$|[-_. ](?:backup|bak|old|orig|copy|alt|draft)s?\d*$"
-    r"|[-_. ](?:backup|bak|old|orig|copy)[-_. ]|conflicted[-_. ]copy)",
-    re.IGNORECASE,
-)
-
-
 CALLOUT_LINE_RE = re.compile(r"^\s*>\s*\[!(figure|table)\]")
+
+# References to figures and tables: @Fig:label, [@tbl:label], -@fig:label
+REFERENCE_RE = re.compile(r"[-\[]?@([Ff]ig|[Tt]bl):([a-zA-Z0-9_\-]+)")
 
 
 def _transclusion_target(name: str) -> str:
@@ -1253,22 +1363,29 @@ def iter_label_lines(content: str):
             yield line
 
 
-def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, str]]:
-    """Scan other markdown files in the project root for figure/table labels.
+def scan_external_labels(
+    source_file: str,
+    is_si: bool,
+    members: Optional[List[str]] = None,
+) -> Dict[str, Dict[str, str]]:
+    """Collect the figure/table labels defined by the manuscript's other documents.
 
     Enables cross-document references (e.g. main text referencing SI figures
     and vice versa). When building the SI document, external figures/tables
     use plain numbers (main text); otherwise they get an S prefix
     (supplementary).
 
-    Backup-looking files and fenced code examples are ignored, and the first
-    file to define a label wins, so that leaving a copy of the SI in the vault
-    root cannot change the numbers of the live document.
+    ``members`` is the declared document set from .manuscript.json, and it is
+    the only thing scanned. Documents are never guessed at: an undeclared file
+    in the vault root contributes nothing, and a reference that no declared
+    document defines is reported as an error rather than silently taking its
+    number from whatever file happened to be read first.
     """
     external: Dict[str, Dict[str, str]] = {}
     source_of: Dict[str, str] = {}
     conflicts: Dict[str, List[str]] = {}
-    skipped: List[str] = []
+    if not members:
+        return external
     try:
         src_path = Path(source_file).resolve()
     except Exception:
@@ -1276,22 +1393,17 @@ def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, s
 
     def register(label: str, num: str, origin: str) -> None:
         if label in external:
-            if external[label]["num"] != num:
-                conflicts.setdefault(
-                    label, [f"{source_of[label]} -> {external[label]['num']}"]
-                ).append(f"{origin} -> {num}")
+            # A label defined twice is a mistake whether or not the two
+            # numbers happen to agree: references to it can only resolve to
+            # one of them, and which one depends on the order of the scan.
+            conflicts.setdefault(
+                label, [f"{source_of[label]} -> {external[label]['num']}"]
+            ).append(f"{origin} -> {num}")
             return  # first definition wins
         external[label] = {"num": num}
         source_of[label] = origin
 
-    candidates = []
-    for md_file in sorted(Path(".").glob("*.md")):
-        if md_file.name.startswith("_temp"):
-            continue
-        if BACKUP_NAME_RE.search(md_file.stem):
-            skipped.append(md_file.name)
-            continue
-        candidates.append(md_file)
+    candidates = [Path(name) for name in members if Path(name).exists()]
 
     # Files that are transcluded into another document are part of that
     # document, not documents in their own right: they must be counted in
@@ -1320,18 +1432,6 @@ def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, s
         except Exception:
             continue
 
-        # Only real documents are scanned. A file with no callout of its own
-        # and nothing transcluded into it (README.md, WRITING.md) holds no
-        # labels, and resolving its prose examples would emit spurious
-        # "transcluded file not found" warnings.
-        has_callout = any(CALLOUT_LINE_RE.match(line) for line in body.splitlines())
-        has_transclusion = any(
-            (md_file.parent / _transclusion_target(name)).exists()
-            for name in re.findall(r"!\[\[(.*?)\]\]", body)
-        )
-        if not has_callout and not has_transclusion:
-            continue
-
         content = resolve_transclusions(body, md_file.parent)
 
         fig_num = 0
@@ -1348,13 +1448,83 @@ def scan_external_labels(source_file: str, is_si: bool) -> Dict[str, Dict[str, s
                 if match:
                     register(match.group(1), f"{prefix}{tbl_num}", md_file.name)
 
-    if skipped:
-        print(f"   Ignoring backup-looking file(s): {', '.join(skipped)}")
     for label, where in conflicts.items():
         print(f"   Warning: '{label}' defined in several files ({'; '.join(where)});")
         print(f"            using {external[label]['num']} from {source_of[label]}.")
 
     return external
+
+
+def check_references(
+    input_file: str,
+    external_labels: Dict[str, Dict[str, str]],
+    members: Optional[List[str]],
+    allow_unresolved: bool = False,
+    extra_known: Optional[Set[str]] = None,
+) -> None:
+    """Fail the build on a reference that no document of this manuscript defines.
+
+    pandoc-crossref would otherwise write the unresolved reference into the
+    finished document as ``¿fig:label?``, which is easy to miss in a long PDF
+    and embarrassing in a submitted one. Catching it here also names the most
+    common cause: a cross-document reference in a manuscript whose document set
+    has not been declared, where the other document is simply not known.
+    """
+    try:
+        content = Path(input_file).read_text(encoding="utf-8")
+    except Exception:
+        return
+
+    body = strip_code_fences(content)
+    # Inline code spans hold examples ( `@Fig:myfig` ), not real references
+    body = re.sub(r"`[^`\n]*`", "", body)
+
+    defined = set()
+    for line in iter_label_lines(body):
+        match = re.search(r"#((?:fig|tbl):[a-zA-Z0-9_\-]+)", line)
+        if match:
+            defined.add(match.group(1))
+
+    # A Digital Garden build resolves references through its own global label
+    # map instead of the document set, so those labels count as known too.
+    known = defined | set(external_labels) | (extra_known or set())
+
+    missing: Dict[str, int] = {}
+    for prefix, name in REFERENCE_RE.findall(body):
+        label = f"{prefix.lower()}:{name}"
+        if label not in known:
+            missing[label] = missing.get(label, 0) + 1
+
+    if not missing:
+        return
+
+    subject = ("1 reference points" if len(missing) == 1
+               else f"{len(missing)} references point")
+    print(f"   {'Warning' if allow_unresolved else 'Error'}: "
+          f"{subject} at a figure or table that no "
+          f"document of this manuscript defines:")
+    for label in sorted(missing):
+        times = missing[label]
+        occurrences = "once" if times == 1 else f"{times} times"
+        print(f"            @{label}  ({occurrences})")
+
+    if not members:
+        print(f"          This manuscript declares no document set, so references to")
+        print(f"          figures and tables in another document cannot be resolved.")
+        print(f"          Declare it in {PROJECT_CONFIG}: in the plugin's build dialog,")
+        print(f"          or in interactive mode, option 4 (Configure Document Set).")
+    else:
+        declared = ", ".join(members)
+        print(f"          The declared document set is: {declared}")
+        print(f"          Check the label for a typo, define it, or remove the reference.")
+
+    if allow_unresolved:
+        print("          Building anyway; the output will contain '¿label?' markers.")
+        return
+
+    print("          To build anyway, turn on \"Allow Unresolved References\" in the")
+    print("          plugin settings, or pass --allow-unresolved-refs.")
+    sys.exit(1)
 
 
 def resolve_transclusions(content: str, base_dir: Path) -> str:
@@ -1543,12 +1713,10 @@ def build_digital_garden(source_file: str, config: Dict[str, Any]):
         # Build it
         # We reuse build_document but target the garden directory
         # We pass the new prefixed filename as output_filename
-        build_document(
-            temp_file,
-            "md-flattened", # Force flat markdown profile
-            use_png=False,
-            include_si_refs=False,
-            frontmatter_file=None, # No frontmatter for individual garden pages usually
+        build_document(BuildSettings(
+            source_file=temp_file,
+            profile="md-flattened",  # Force flat markdown profile
+            frontmatter_file=None,  # Garden pages carry no frontmatter of their own
             figure_format=config.get("figure_format", "png"),
             figure_background=config.get("figure_background", "white"),
             visualize_captions=config.get("visualize_captions", False),
@@ -1561,8 +1729,8 @@ def build_digital_garden(source_file: str, config: Dict[str, Any]):
             output_filename=new_stem,
             figure_offset=file_offsets[i]["figure_offset"],
             table_offset=file_offsets[i]["table_offset"],
-            global_label_map=global_label_map
-        )
+            global_label_map=global_label_map,
+        ))
         
         # Cleanup temp
         if Path(temp_file).exists():
@@ -1619,23 +1787,125 @@ def build_digital_garden(source_file: str, config: Dict[str, Any]):
     print(f"✓ Digital Garden built in {garden_dir}")
 
 
-def build_document(source_file: str, profile: str, use_png: bool, include_si_refs: bool,
-                   frontmatter_file: Optional[str] = None, font: Optional[str] = None,
-                   fontsize: Optional[str] = None, citation_style: Optional[str] = None,
-                   si_file: Optional[str] = None, is_si: bool = False,
-                   linespacing: Optional[str] = None, paragraph_style: Optional[str] = None,
-                   linenumbers: Optional[bool] = None, pagenumbers: Optional[bool] = None,
-                   numbered_headings: Optional[bool] = None,
-                   language: Optional[str] = None, tex_mode: Optional[str] = None,
-                   figure_format: Optional[str] = None, figure_background: Optional[str] = None,
-                   papersize: Optional[str] = None,
-                   margin_top: Optional[str] = None, margin_bottom: Optional[str] = None,
-                   margin_left: Optional[str] = None, margin_right: Optional[str] = None,
-                   visualize_captions: bool = False, caption_style: str = "plain",
-                   output_dir: Optional[str] = None, output_filename: Optional[str] = None,
-                   figure_offset: int = 0, table_offset: int = 0,
-                   global_label_map: Optional[Dict[str, int]] = None):
-    """Build the document with specified profile."""
+@dataclass
+class BuildSettings:
+    """Everything one document's build needs, in one place.
+
+    This is the single description of a build: the same field names are used
+    by the command line, the interactive menu, the plugin's .build_config.json
+    and the build itself, so a new option is added once rather than in four
+    places that can drift apart. Passing it as an object also means call sites
+    name what they set -- ``build_document`` used to take 26 positional
+    arguments, where one transposed pair was a silently wrong build.
+    """
+
+    # What to build
+    source_file: str = ""
+    scope: Optional[str] = None
+    frontmatter_file: Optional[str] = None
+    profile: str = "pdf-default"
+    is_si: bool = False
+    members: Optional[List[str]] = None
+
+    # Bibliography
+    citation_style: Optional[str] = None
+    include_si_refs: bool = False
+    si_file: Optional[str] = None
+
+    # Appearance
+    font: Optional[str] = None
+    fontsize: Optional[str] = None
+    linespacing: Optional[str] = None
+    paragraph_style: Optional[str] = None
+    linenumbers: Optional[bool] = None
+    pagenumbers: Optional[bool] = None
+    numbered_headings: Optional[bool] = None
+    language: Optional[str] = None
+    papersize: Optional[str] = None
+    margin_top: Optional[str] = None
+    margin_bottom: Optional[str] = None
+    margin_left: Optional[str] = None
+    margin_right: Optional[str] = None
+
+    # Format-specific
+    use_png: bool = False
+    tex_mode: Optional[str] = None
+    figure_format: Optional[str] = None
+    figure_background: Optional[str] = None
+    visualize_captions: bool = False
+    caption_style: str = "plain"
+    digital_garden: bool = False
+
+    # Checks
+    allow_unresolved_refs: bool = False
+
+    # Set by the Digital Garden builder for each page it emits
+    output_dir: Optional[str] = None
+    output_filename: Optional[str] = None
+    figure_offset: int = 0
+    table_offset: int = 0
+    global_label_map: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def field_names(cls) -> List[str]:
+        return [f.name for f in fields(cls)]
+
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> "BuildSettings":
+        """Build settings from a configuration dictionary.
+
+        Unknown keys are ignored and missing ones keep their default, so an
+        older .build_config.json still loads.
+        """
+        known = cls.field_names()
+        values = {key: config[key] for key in known if config.get(key) is not None}
+        return cls(**values)
+
+    def to_config(self) -> Dict[str, Any]:
+        """The configuration dictionary for this build."""
+        return {name: getattr(self, name) for name in self.field_names()}
+
+
+def build_document(settings: BuildSettings) -> None:
+    """Build one document according to ``settings``.
+
+    The settings are unpacked into locals once, here, so that the body below
+    reads as ordinary code rather than ``settings.this`` on every line.
+    """
+    source_file = settings.source_file
+    profile = settings.profile
+    use_png = settings.use_png
+    include_si_refs = settings.include_si_refs
+    frontmatter_file = settings.frontmatter_file
+    font = settings.font
+    fontsize = settings.fontsize
+    citation_style = settings.citation_style
+    si_file = settings.si_file
+    is_si = settings.is_si
+    linespacing = settings.linespacing
+    paragraph_style = settings.paragraph_style
+    linenumbers = settings.linenumbers
+    pagenumbers = settings.pagenumbers
+    numbered_headings = settings.numbered_headings
+    language = settings.language
+    tex_mode = settings.tex_mode
+    figure_format = settings.figure_format
+    figure_background = settings.figure_background
+    papersize = settings.papersize
+    margin_top = settings.margin_top
+    margin_bottom = settings.margin_bottom
+    margin_left = settings.margin_left
+    margin_right = settings.margin_right
+    visualize_captions = settings.visualize_captions
+    caption_style = settings.caption_style
+    output_dir = settings.output_dir
+    output_filename = settings.output_filename
+    figure_offset = settings.figure_offset
+    table_offset = settings.table_offset
+    global_label_map = settings.global_label_map
+    members = settings.members
+    allow_unresolved_refs = settings.allow_unresolved_refs
+
     # Get profile info
     _, _, fmt = get_profile_info(profile)
     
@@ -1915,7 +2185,14 @@ def build_document(source_file: str, profile: str, use_png: bool, include_si_ref
     # Scan companion files for cross-document figure/table references
     # (e.g. main text referencing SI figures and vice versa)
     if fmt in ("pdf", "latex", "docx", "md"):
-        external_labels = scan_external_labels(source_file, is_si)
+        external_labels = scan_external_labels(source_file, is_si, members)
+        check_references(
+            input_file,
+            external_labels,
+            members,
+            allow_unresolved_refs,
+            set(global_label_map or {}),
+        )
         if external_labels:
             external_labels_file = f"_temp_extlabels_{output_name}.json"
             with open(external_labels_file, "w") as f:
@@ -1982,12 +2259,26 @@ def box_bottom() -> str:
     """Return bottom border."""
     return "└" + "─" * BOX_WIDTH + "┘"
 
+def plugin_version() -> str:
+    """The version of the plugin this build script was installed with.
+
+    A vault keeps its own copy of the plugin, so when a build behaves
+    unexpectedly the first question is which copy produced it.
+    """
+    try:
+        manifest = SCRIPT_DIR.parent / "manifest.json"
+        with open(manifest, "r", encoding="utf-8") as f:
+            return str(json.load(f).get("version", "unknown"))
+    except Exception:
+        return "unknown"
+
+
 def print_header():
     """Print application header."""
     print()
     print("╔" + "═" * BOX_WIDTH + "╗")
     print("║" + "Manuscript Build System".center(BOX_WIDTH) + "║")
-    print("║" + "Cross-Platform • Multi-Profile".center(BOX_WIDTH) + "║")
+    print("║" + f"version {plugin_version()}".center(BOX_WIDTH) + "║")
     print("╚" + "═" * BOX_WIDTH + "╝")
     print()
 
@@ -1999,7 +2290,17 @@ def print_build_summary(config: Dict[str, Any]) -> None:
     if fmt == "pdf" and config.get("output_tex") and not config.get("tex_mode"):
         fmt = "latex"
     print(box_top("Build Configuration"))
-    print(box_row(f"Document:     {config.get('source_file', config.get('doc_type', 'unknown'))}"))
+    scope_labels = {
+        "both": "Main text + supplementary information",
+        "main": "Main text (declared set)",
+        "si": "Supplementary information (declared set)",
+    }
+    document = (
+        config.get('source_file')
+        or scope_labels.get(config.get('scope'))
+        or config.get('doc_type', 'unknown')
+    )
+    print(box_row(f"Document:     {document}"))
     print(box_row(f"Profile:      {config['profile']}"))
     print(box_row(f"Format:       {fmt.upper()}"))
     fm_display = config.get('frontmatter_file') or 'None'
@@ -2008,7 +2309,10 @@ def print_build_summary(config: Dict[str, Any]) -> None:
         print(box_row(f"Figures:      {'PNG (raster)' if config['use_png'] else 'SVG (vector)'}"))
     print(box_row(f"SI Refs:      {'Yes' if config['include_si_refs'] else 'No'}"))
     if config.get('is_si'):
-        print(box_row("SI Format:    Yes (S-prefixed figures/tables)"))
+        print(box_row("Numbering:    Supplementary (S-prefixed figures/tables)"))
+    members = config.get('members')
+    if members:
+        print(box_row(f"Label scope:  Declared set ({len(members)} documents)"))
     if fmt == "md":
         if config.get('visualize_captions'):
             print(box_row("Captions:     Visible (Visualized)"))
@@ -2277,26 +2581,77 @@ def configure_defaults() -> None:
     input("Press Enter to continue...")
 
 
+def configure_project() -> None:
+    """Declare which files make up this manuscript (.manuscript.json)."""
+    md_files = list_markdown_files()
+    if not md_files:
+        print("No markdown files found in the current directory.")
+        return
+
+    project = load_project()
+    labels = {
+        "maintext": "Main text",
+        "si": "Supplementary information",
+        "frontmatter": "Frontmatter for the main text",
+        "si_frontmatter": "Frontmatter for the SI",
+    }
+
+    print()
+    print(box_top("Document Set"))
+    print(box_row("Declaring the documents lets the build derive supplementary"))
+    print(box_row("numbering and cross-document references, and stops stray"))
+    print(box_row("copies in the vault root from affecting figure numbers."))
+    print(box_bottom())
+
+    for key in ("maintext", "si", "frontmatter", "si_frontmatter"):
+        current = project.get(key)
+        print()
+        print(box_top(labels[key]))
+        print(box_row(" 0) None"))
+        for i, f in enumerate(md_files, 1):
+            marker = "  (current)" if f == current else ""
+            print(box_row(f"{i:2}) {f}{marker}"))
+        print(box_bottom())
+        choice = input(f"Select [0-{len(md_files)}, Enter=keep current]: ").strip()
+        if not choice:
+            continue
+        try:
+            index = int(choice)
+            project[key] = md_files[index - 1] if index > 0 else None
+        except (ValueError, IndexError):
+            print("   Invalid choice, keeping current value.")
+
+    save_project(project)
+    print()
+    print(f"✓ Saved document set to {PROJECT_CONFIG}")
+    print()
+
+
 def interactive_menu() -> Dict[str, Any]:
     """Display interactive menu and return configuration."""
     print_header()
-    
+
     # Check if we have a last build for quick build
     last_config = load_last_config()
-    
+
     # Main menu
     print(box_top("Main Menu"))
     print(box_row("1) Build Document"))
     print(box_row("2) Quick Build (Repeat Last Build)"))
     print(box_row("3) Configure Style/Citation Defaults"))
+    print(box_row("4) Configure Document Set (main text / SI)"))
     print(box_bottom())
-    
-    main_choice = input("Select option [1-3]: ").strip()
-    
+
+    main_choice = input("Select option [1-4]: ").strip()
+
+    if main_choice == "4":
+        configure_project()
+        return interactive_menu()  # Show menu again after configuring
+
     if main_choice == "3":
         configure_defaults()
         return interactive_menu()  # Show menu again after configuring
-    
+
     if main_choice == "2":
         # Quick build - use last configuration
         if last_config:
@@ -2331,18 +2686,44 @@ def interactive_menu() -> Dict[str, Any]:
     if not md_files:
         print("No markdown files found in the current directory.")
         sys.exit(1)
-    
-    print(box_top("Select Document"))
-    for i, f in enumerate(md_files, 1):
-        print(box_row(f"{i:2}) {f}"))
-    print(box_bottom())
-    doc_choice = input(f"Select document [1-{len(md_files)}]: ").strip()
-    try:
-        doc_idx = int(doc_choice) - 1
-        source_file = md_files[doc_idx]
-    except (ValueError, IndexError):
-        source_file = md_files[0]  # default to first file
-    print()
+
+    # When the project declares its document set, build by scope: the main
+    # text and the SI are then named once, and their numbering follows.
+    project = load_project()
+    scope = None
+    source_file = None
+    if project.get("maintext") or project.get("si"):
+        print(box_top("Select Document"))
+        options = []
+        if project.get("maintext") and project.get("si"):
+            options.append(("both", "Whole manuscript (main text + supplementary information)"))
+        if project.get("maintext"):
+            options.append(("main", f"Main text only ({project['maintext']})"))
+        if project.get("si"):
+            options.append(("si", f"Supplementary information only ({project['si']})"))
+        options.append((None, "Another file..."))
+        for i, (_, label) in enumerate(options, 1):
+            print(box_row(f"{i:2}) {label}"))
+        print(box_bottom())
+        choice = input(f"Select document [1-{len(options)}]: ").strip()
+        try:
+            scope = options[int(choice) - 1][0]
+        except (ValueError, IndexError):
+            scope = options[0][0]
+        print()
+
+    if scope is None:
+        print(box_top("Select Document"))
+        for i, f in enumerate(md_files, 1):
+            print(box_row(f"{i:2}) {f}"))
+        print(box_bottom())
+        doc_choice = input(f"Select document [1-{len(md_files)}]: ").strip()
+        try:
+            doc_idx = int(doc_choice) - 1
+            source_file = md_files[doc_idx]
+        except (ValueError, IndexError):
+            source_file = md_files[0]  # default to first file
+        print()
     
     # Format selection
     print(box_top("Output Format"))
@@ -2412,31 +2793,33 @@ def interactive_menu() -> Dict[str, Any]:
     use_png = False
     include_si_refs = False
     
-    # Frontmatter selection - list all markdown files plus "None" option
-    print(box_top("Select Frontmatter"))
-    print(box_row(f" 0) None (no frontmatter)"))
-    for i, f in enumerate(md_files, 1):
-        print(box_row(f"{i:2}) {f}"))
-    print(box_bottom())
-    fm_choice = input(f"Select frontmatter [0-{len(md_files)}]: ").strip()
+    # Frontmatter selection - list all markdown files plus "None" option.
+    # Under a declared document set the frontmatter comes with the set.
     frontmatter_file = None
-    try:
-        fm_idx = int(fm_choice)
-        if fm_idx > 0:
-            frontmatter_file = md_files[fm_idx - 1]
-    except (ValueError, IndexError):
-        frontmatter_file = None
-    print()
-    
+    if scope is None:
+        print(box_top("Select Frontmatter"))
+        print(box_row(f" 0) None (no frontmatter)"))
+        for i, f in enumerate(md_files, 1):
+            print(box_row(f"{i:2}) {f}"))
+        print(box_bottom())
+        fm_choice = input(f"Select frontmatter [0-{len(md_files)}]: ").strip()
+        try:
+            fm_idx = int(fm_choice)
+            if fm_idx > 0:
+                frontmatter_file = md_files[fm_idx - 1]
+        except (ValueError, IndexError):
+            frontmatter_file = None
+        print()
+
     print(box_top("Options"))
-    
+
     # SI references option
     si_refs_choice = input("│  Include SI references in bibliography? [y/N]: ").strip().lower()
     include_si_refs = si_refs_choice == 'y'
-    
-    # If including SI refs, ask which file contains SI
+
+    # Which file holds the SI references. Declared sets already name it.
     si_file = None
-    if include_si_refs:
+    if include_si_refs and scope is None:
         print("│")
         print("│  Select SI file for reference extraction:")
         for i, f in enumerate(md_files, 1):
@@ -2446,8 +2829,8 @@ def interactive_menu() -> Dict[str, Any]:
             si_idx = int(si_choice) - 1
             si_file = md_files[si_idx]
         except (ValueError, IndexError):
-            si_file = SUPPINFO if Path(SUPPINFO).exists() else None
-    
+            si_file = project.get("si")
+
     if fmt == "docx":
         png_choice = input("│  Convert figures to PNG instead of vector SVG? [y/N]: ").strip().lower()
         use_png = png_choice == 'y'
@@ -2489,9 +2872,13 @@ def interactive_menu() -> Dict[str, Any]:
                 except (ValueError, IndexError):
                     pass
     
-    # Ask if this is an SI document (for SI-specific formatting)
-    is_si_choice = input("│  Apply SI formatting (S-prefixed figures/tables)? [y/N]: ").strip().lower()
-    is_si = is_si_choice == 'y'
+    # Supplementary numbering follows from the declared document set; it is
+    # only asked for when building a file that is not part of one.
+    if scope is None:
+        is_si_choice = input("│  Apply SI formatting (S-prefixed figures/tables)? [y/N]: ").strip().lower()
+        is_si = is_si_choice == 'y'
+    else:
+        is_si = None
 
     if fmt == "md":
         visualize_captions_choice = input("│  Visualize captions? [y/N]: ").strip().lower()
@@ -2514,6 +2901,8 @@ def interactive_menu() -> Dict[str, Any]:
         "include_si_refs": include_si_refs,
         "si_file": si_file,
         "is_si": is_si,
+        "scope": scope,
+        "allow_unresolved_refs": False,
         "tex_mode": tex_mode,
         "font": defaults.get('font'),
         "fontsize": defaults.get('fontsize'),
@@ -2553,35 +2942,16 @@ def parse_arguments() -> Tuple[Optional[Dict[str, Any]], bool, bool]:
         print_help()
         sys.exit(0)
     
-    # Parse explicit arguments
-    config = {
-        "source_file": "",
-        "frontmatter_file": None,
-        "profile": "pdf-default",
-        "use_png": False,
-        "include_si_refs": False,
-        "si_file": None,
-        "is_si": False,
-        "tex_mode": None,
-        "font": None,
-        "fontsize": None,
-        "citation_style": None,
-        "linespacing": None,
-        "paragraph_style": None,
-        "linenumbers": None,
-        "pagenumbers": None,
-        "numbered_headings": None,
-        "language": None,
-        "figure_format": None,
-        "figure_background": None,
-        "papersize": None,
-        "margin_top": None,
-        "margin_bottom": None,
-        "margin_left": None,
-        "margin_right": None,
+    # Start from the defaults that BuildSettings declares, so a new option is
+    # added in one place rather than repeated here.
+    config = BuildSettings().to_config()
+    config.update({
+        # Sentinels: "not given on the command line", resolved further down
+        # or derived from the declared document set.
+        "is_si": None,
         "visualize_captions": None,
         "caption_style": None,
-    }
+    })
     
     for arg in args:
         if arg.startswith("--source="):
@@ -2623,6 +2993,12 @@ def parse_arguments() -> Tuple[Optional[Dict[str, Any]], bool, bool]:
             config["include_si_refs"] = True
         elif arg == "--si":
             config["is_si"] = True
+        elif arg == "--no-si":
+            config["is_si"] = False
+        elif arg == "--allow-unresolved-refs":
+            config["allow_unresolved_refs"] = True
+        elif arg.startswith("--scope="):
+            config["scope"] = arg.split("=", 1)[1].strip().lower()
         elif arg == "--tex":
             config["tex_mode"] = "portable"
         elif arg == "--tex-portable":
@@ -2657,12 +3033,11 @@ def parse_arguments() -> Tuple[Optional[Dict[str, Any]], bool, bool]:
             config["caption_style"] = "html"
         elif arg.startswith("--caption-style="):
             config["caption_style"] = arg.split("=", 1)[1]
-        # Legacy support for main|si
+        # Legacy main|si: the declared document set says which files these are
         elif arg == "main":
-            config["source_file"] = MAINTEXT
+            config["scope"] = "main"
         elif arg == "si":
-            config["source_file"] = SUPPINFO
-            config["is_si"] = True
+            config["scope"] = "si"
     
     # Apply defaults for markdown/garden builds: captions ON by default
     if config.get("profile") == "md-flattened" or config.get("digital_garden"):
@@ -2677,9 +3052,15 @@ def parse_arguments() -> Tuple[Optional[Dict[str, Any]], bool, bool]:
     if config["caption_style"] is None:
         config["caption_style"] = "plain"
     
+    if config["scope"]:
+        if config["scope"] not in ("both", "main", "si"):
+            print(f"Error: unknown --scope={config['scope']} (use both, main or si).")
+            sys.exit(1)
+        return config, False, False
+
     if config["source_file"]:
         return config, False, False
-    
+
     return None, False, False
 
 
@@ -2703,6 +3084,7 @@ Usage:
   python build.py [options]            Command-line mode
 
 Options:
+  --scope=both|main|si       Build the declared document set (see Document set)
   --source=FILE              Source markdown file to build
   --frontmatter=FILE         Frontmatter file to prepend (optional)
   --profile=NAME             Use specific profile (e.g., --profile=pdf-nature)
@@ -2725,8 +3107,10 @@ Options:
   --csl=STYLE                Use citation style (installed: {style_list})
   --png                      DOCX: rasterise figures to PNG (default: vector SVG)
   --include-si-refs          Include SI citations in bibliography
-  --si-file=FILE             SI file for reference extraction
-  --si                       Apply SI formatting (S-prefixed figures/tables)
+  --si-file=FILE             SI file for reference extraction (declared sets name it)
+  --si                       Force supplementary numbering (S-prefixed figures/tables)
+  --no-si                    Force plain numbering
+  --allow-unresolved-refs    Warn instead of failing on an unresolved @Fig:/@Tbl: reference
   --tex                      Export Portable LaTeX (.tex) instead of PDF
   --tex-source               Export LaTeX source that matches the PDF profile (including fonts)
   --tex-portable             Export Portable LaTeX (.tex) instead of PDF
@@ -2740,12 +3124,27 @@ Options:
   --last                     Repeat last build configuration
   --help, -h                 Show this help message
 
-  main|si                    Legacy: build 01_maintext.md or 02_supp_info.md
+  main|si                    Legacy spelling of --scope=main / --scope=si
+
+Document set:
+  A manuscript is declared once in .manuscript.json (interactive mode, option 4,
+  or the plugin's build dialog):
+
+      {{"version": 1,
+       "frontmatter": "01-frontmatter.md",
+       "maintext":    "02-maintext.md",
+       "si":          "03-supp_info.md"}}
+
+  --scope then builds those documents, deriving supplementary numbering from
+  the declaration rather than from a flag, and collecting cross-document
+  figure/table numbers from the declared documents only -- so a stray copy in
+  the vault root cannot change the numbers of the live manuscript.
 
 Examples:
+  python build.py --scope=both --profile=pdf-nature
+  python build.py --scope=si --profile=docx-manuscript
   python build.py --source=01_maintext.md --frontmatter=00_frontmatter.md
   python build.py --source=my_draft.md --profile=pdf-nature --csl=nature
-  python build.py --source=02_supp_info.md --si --profile=pdf-default
   python build.py --source=manuscript.md --profile=pdf-default --tex
   python build.py --source=manuscript.md --profile=pdf-default --tex-source
   python build.py --source=manuscript.md --profile=pdf-default --tex-body
@@ -2784,6 +3183,63 @@ def setup_working_directory():
     # print("Warning: Could not determine project root. Running from current directory.")
 
 
+def expand_scope(
+    config: Dict[str, Any],
+    project: Dict[str, Optional[str]],
+) -> List[Dict[str, Any]]:
+    """Turn one build request into the list of documents to build.
+
+    Without ``--scope`` this is the single document named by ``--source=``,
+    with its SI settings derived from the declaration. With ``--scope`` the
+    documents come from the declaration itself, which is what lets a whole
+    manuscript -- main text and supplementary information -- be built from one
+    request, each with the right numbering.
+    """
+    scope = config.get("scope")
+
+    if not scope:
+        single = dict(config)
+        resolve_document_set(single, project)
+        single["is_si"] = bool(single.get("is_si"))
+        single["members"] = project_members(project)
+        return [single]
+
+    if not project:
+        print(f"Error: --scope needs a document set declared in {PROJECT_CONFIG}.")
+        print("       Declare it in the plugin's build dialog, or build a single")
+        print("       document with --source=FILE.")
+        sys.exit(1)
+
+    wanted = {"both": ("maintext", "si"), "main": ("maintext",), "si": ("si",)}[scope]
+    members = project_members(project)
+    documents: List[Dict[str, Any]] = []
+
+    for key in wanted:
+        source = project.get(key)
+        if not source:
+            print(f"Error: {PROJECT_CONFIG} declares no '{key}' document.")
+            sys.exit(1)
+        if not Path(source).exists():
+            print(f"Error: declared '{key}' document not found: {source}")
+            sys.exit(1)
+
+        document = dict(config)
+        document["source_file"] = source
+        document["is_si"] = key == "si"
+        document["frontmatter_file"] = project.get(
+            "frontmatter" if key == "maintext" else "si_frontmatter"
+        )
+        document["members"] = members
+        if key == "si":
+            # The SI does not fold its own citations into its own bibliography.
+            document["include_si_refs"] = False
+        elif document.get("include_si_refs") and not document.get("si_file"):
+            document["si_file"] = project.get("si")
+        documents.append(document)
+
+    return documents
+
+
 def main():
     """Main entry point."""
     setup_working_directory()
@@ -2803,12 +3259,19 @@ def main():
             print("Run interactively first or specify options.")
             sys.exit(1)
         print_header()
-        source = config.get('source_file', config.get('doc_type', 'unknown'))
+        scope_labels = {"both": "main text + SI", "main": "main text", "si": "SI"}
+        source = (
+            scope_labels.get(config.get("scope"))
+            or config.get("source_file")
+            or config.get("doc_type", "unknown")
+        )
         print(f"Repeating last build: {source} → {config['profile']}")
         print()
     
     if not config:
         config = interactive_menu()
+
+    project = load_project()
 
     if config is not None and "tex_mode" not in config:
         if config.get("output_tex"):
@@ -2820,48 +3283,30 @@ def main():
     
     # Save configuration
     save_config(config)
-    
-    # Display build summary (skip if already shown in quick build)
-    if not use_last:
-        print()
-        print_build_summary(config)
-        print()
-    
-    # Build document or garden
-    if config.get("digital_garden"):
-        build_digital_garden(config["source_file"], config)
-    else:
-        build_document(
-            config["source_file"],
-            config["profile"],
-            config["use_png"],
-            config["include_si_refs"],
-            config.get("frontmatter_file"),
-            config.get("font"),
-            config.get("fontsize"),
-            config.get("citation_style"),
-            config.get("si_file"),
-            config.get("is_si", False),
-            config.get("linespacing"),
-            config.get("paragraph_style"),
-            config.get("linenumbers"),
-            config.get("pagenumbers"),
-            config.get("numbered_headings"),
-            config.get("language"),
-            config.get("tex_mode"),
-            config.get("figure_format"),
-            config.get("figure_background"),
-            config.get("papersize"),
-            config.get("margin_top"),
-            config.get("margin_bottom"),
-            config.get("margin_left"),
-            config.get("margin_right"),
-            config.get("visualize_captions", False),
-            config.get("caption_style", "plain"),
-        )
-    
+
+    # One request can cover several documents (--scope=both)
+    documents = expand_scope(config, project)
+    multiple = len(documents) > 1
+
+    for index, document in enumerate(documents, 1):
+        # Display build summary (skip if already shown in quick build)
+        if not use_last or multiple:
+            print()
+            if multiple:
+                print(f"── Document {index} of {len(documents)} "
+                      f"────────────────────────────────")
+            print_build_summary(document)
+            print()
+
+        # Build document or garden
+        if document.get("digital_garden"):
+            build_digital_garden(document["source_file"], document)
+        else:
+            build_document(BuildSettings.from_config(document))
+
     print()
-    print("✓ Build complete!")
+    print("✓ Build complete!" if not multiple
+          else f"✓ Build complete! ({len(documents)} documents)")
     print()
 
 

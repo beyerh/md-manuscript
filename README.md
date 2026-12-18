@@ -25,6 +25,7 @@ Both methods support:
 - Custom fonts, citation styles, formatting options
 - Web-ready markdown export for digital gardens (Vercel, GitHub Pages, etc.)
 - Cross-document figure/table references between main text and supplementary information (e.g. `@Fig:figure2 b` in the SI renders as "Figure 2b", `@Fig:results` in the main text renders as "Figure S5") — resolved automatically at build time, see [WRITING.md](WRITING.md#cross-references)
+- A declared document set (main text + supplementary information): build both in one run, with supplementary numbering derived from the declaration rather than set by hand, see [WRITING.md](WRITING.md#document-set)
 
 **Output:** All documents are created in the `export/` folder.
 
@@ -356,4 +357,43 @@ For publishing your manuscript as a digital garden, you can use the **Digital Ga
 
 ---
 ## Development
-See `obsidian-manuscript-build/README.md`
+
+The plugin's source is `obsidian-manuscript-build/src/main.ts`; `main.js` is
+built from it, so never edit a `main.js` by hand — the next build overwrites it.
+The build script and Lua filters under
+`.obsidian/plugins/obsidian-md-manuscript/resources/` have no build step and are
+edited in place.
+
+### Installing a change
+
+```bash
+scripts/install.sh                 # build and update this repository's copy
+scripts/install.sh /path/to/vault  # also install into another vault
+```
+
+This builds the plugin, copies it where it belongs, and checks that every copy
+matches, so the copies cannot drift apart. Reload the plugin in Obsidian
+afterwards (Settings → Community plugins, toggle it off and on). Each build
+prints the plugin version in its header, so you can tell which copy produced a
+document.
+
+### Tests
+
+```bash
+python3 tests/run_tests.py          # fast checks, no Pandoc needed (~1 s)
+python3 tests/run_tests.py --full   # also build the template manuscript
+```
+
+The fast checks cover the document set, cross-document numbering and the
+unresolved-reference check. `--full` builds the bundled template to PDF and Word
+and inspects the result: that both documents appear, that figures and tables are
+numbered (`Figure 1`, `Figure S1`), that cross-document references resolved, that
+figures are embedded in the Word file, and that no `¿label?` or `Figure ??`
+marker survived. It also checks that the build *refuses* to produce a broken
+document: a typo'd reference, a manuscript with no declared document set, and a
+stale copy of a document in the vault root.
+
+Run `--full` before releasing a change to the build script, the Lua filters or
+the profiles.
+
+See also `obsidian-manuscript-build/README.md`.

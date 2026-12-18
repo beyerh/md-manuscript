@@ -22,7 +22,7 @@ Cras mattis consectetur purus sit amet fermentum. Curabitur blandit tempus portt
 
 Donec ullamcorper nulla non metus auctor fringilla. Vestibulum id ligula porta felis euismod semper. Praesent commodo cursus magna, vel scelerisque nisl consectetur et. Fusce dapibus, tellus ac cursus commodo, tortor mauris condimentum nibh, ut fermentum massa justo sit amet risus.
 
-Maecenas ultricies mi eget mauris pharetra viverra. The main findings are illustrated in **@Fig:results** and the summary data is provided in **@Tbl:data**. Additional data is available in the Supporting Information (see **Figure S1** and **Table S1**).
+Maecenas ultricies mi eget mauris pharetra viverra. The main findings are illustrated in **@Fig:results** and the summary data is provided in **@Tbl:data**. Additional data is available in the Supporting Information (see **@Fig:s1** and **@Tbl:s1**).
 
 # Methods
 ## A new method
@@ -59,7 +59,7 @@ $$
 # Results
 
 ## Main Findings
-Fusce convallis metus id felis luctus adipiscing. Aliquam erat volutpat. Nam dui mi, tincidunt quis, accumsan porttitor, facilisis luctus, metus. As shown in **@Fig:results**, phasellus ultrices nulla quis nibh. Raw unprocessed data for this analysis are provided in **Figure S1** (Supporting Information).
+Fusce convallis metus id felis luctus adipiscing. Aliquam erat volutpat. Nam dui mi, tincidunt quis, accumsan porttitor, facilisis luctus, metus. As shown in **@Fig:results**, phasellus ultrices nulla quis nibh. Raw unprocessed data for this analysis are provided in **@Fig:s1** (Supporting Information).
 
 ## Figures and Tables
 

@@ -40,6 +40,12 @@ module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
 var import_child_process = require("child_process");
 var path = __toESM(require("path"));
+var EMPTY_DOCUMENT_SET = {
+  frontmatter: null,
+  maintext: null,
+  si: null,
+  siFrontmatter: null
+};
 var DEFAULT_SETTINGS = {
   pythonPath: "python3",
   buildScriptPath: "",
@@ -52,6 +58,7 @@ var DEFAULT_SETTINGS = {
   defaultVisualizeCaptions: false,
   defaultCaptionStyle: "plain",
   showNotifications: true,
+  allowUnresolvedRefs: false,
   autoOpenExport: false
 };
 var FONT_PRESETS = {
@@ -352,15 +359,51 @@ var ManuscriptBuildPlugin = class extends import_obsidian.Plugin {
       return "Journals";
     return "General";
   }
+  /** Read the manuscript's declared document set from .manuscript.json. */
+  loadDocumentSet() {
+    try {
+      const fs = require("fs");
+      const setPath = path.join(this.getVaultPath(), ".manuscript.json");
+      if (fs.existsSync(setPath)) {
+        const data = JSON.parse(fs.readFileSync(setPath, "utf8"));
+        return {
+          frontmatter: data.frontmatter || null,
+          maintext: data.maintext || null,
+          si: data.si || null,
+          siFrontmatter: data.si_frontmatter || null
+        };
+      }
+    } catch (e) {
+      console.error("Failed to read .manuscript.json:", e);
+    }
+    return { ...EMPTY_DOCUMENT_SET };
+  }
+  /** Write the declared document set, so the build script can derive from it. */
+  saveDocumentSet(set) {
+    try {
+      const fs = require("fs");
+      const setPath = path.join(this.getVaultPath(), ".manuscript.json");
+      const data = {
+        version: 1,
+        frontmatter: set.frontmatter,
+        maintext: set.maintext,
+        si: set.si,
+        si_frontmatter: set.siFrontmatter
+      };
+      fs.writeFileSync(setPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+    } catch (e) {
+      console.error("Failed to write .manuscript.json:", e);
+      new import_obsidian.Notice("Could not save the document set (.manuscript.json)");
+    }
+  }
   async buildWithDefaults(sourceFile) {
     const config = {
+      scope: "file",
       sourceFile,
       frontmatterFile: null,
       profile: this.settings.defaultProfile,
       usePng: false,
       includeSiRefs: false,
-      siFile: null,
-      isSi: false,
       texMode: "",
       font: this.settings.defaultFont,
       fontSize: this.settings.defaultFontSize,
@@ -393,13 +436,14 @@ var ManuscriptBuildPlugin = class extends import_obsidian.Plugin {
         const content = fs.readFileSync(configPath, "utf8");
         const data = JSON.parse(content);
         return {
+          // Builds saved before document sets existed named a single
+          // file; they reopen as a single-file build.
+          scope: data.scope || "file",
           sourceFile: data.source_file || "",
           frontmatterFile: data.frontmatter_file || null,
           profile: data.profile || this.settings.defaultProfile,
           usePng: data.use_png || false,
           includeSiRefs: data.include_si_refs || false,
-          siFile: data.si_file || null,
-          isSi: data.is_si || false,
           texMode: data.tex_mode || (data.output_tex ? "portable" : ""),
           font: data.font !== void 0 ? data.font : this.settings.defaultFont,
           fontSize: data.fontsize || this.settings.defaultFontSize,
@@ -432,13 +476,12 @@ var ManuscriptBuildPlugin = class extends import_obsidian.Plugin {
     const fs = require("fs");
     const configPath = path.join(this.getVaultPath(), ".build_config.json");
     const data = {
-      source_file: config.sourceFile,
-      frontmatter_file: config.frontmatterFile,
+      scope: config.scope === "file" ? null : config.scope,
+      source_file: config.scope === "file" ? config.sourceFile : null,
+      frontmatter_file: config.scope === "file" ? config.frontmatterFile : null,
       profile: config.profile,
       use_png: config.usePng,
       include_si_refs: config.includeSiRefs,
-      si_file: config.siFile,
-      is_si: config.isSi,
       tex_mode: config.texMode || null,
       font: config.font || null,
       fontsize: config.fontSize,
@@ -467,15 +510,29 @@ var ManuscriptBuildPlugin = class extends import_obsidian.Plugin {
       console.error("Failed to save build config:", e);
     }
   }
+  /** What this build is called in notices and the output window. */
+  describeBuild(config) {
+    switch (config.scope) {
+      case "both":
+        return "main text + supplementary information";
+      case "main":
+        return "main text";
+      case "si":
+        return "supplementary information";
+      default:
+        return config.sourceFile;
+    }
+  }
   executeBuild(config) {
     var _a, _b;
     this.saveBuildConfig(config);
     const vaultPath = this.getVaultPath();
     const args = this.buildCommandArgs(config);
+    const label = this.describeBuild(config);
     if (this.settings.showNotifications) {
-      new import_obsidian.Notice(`Building ${config.sourceFile}...`);
+      new import_obsidian.Notice(`Building ${label}...`);
     }
-    const outputModal = new BuildOutputModal(this.app, config.sourceFile);
+    const outputModal = new BuildOutputModal(this.app, label);
     outputModal.open();
     this.buildProcess = (0, import_child_process.spawn)(this.settings.pythonPath, args, {
       cwd: vaultPath,
@@ -521,9 +578,13 @@ Error: ${err.message}`, true);
   buildCommandArgs(config) {
     const scriptPath = this.getBuildScriptPath();
     const args = [scriptPath];
-    args.push(`--source=${config.sourceFile}`);
-    if (config.frontmatterFile) {
-      args.push(`--frontmatter=${config.frontmatterFile}`);
+    if (config.scope === "file") {
+      args.push(`--source=${config.sourceFile}`);
+      if (config.frontmatterFile) {
+        args.push(`--frontmatter=${config.frontmatterFile}`);
+      }
+    } else {
+      args.push(`--scope=${config.scope}`);
     }
     args.push(`--profile=${config.profile}`);
     if (config.usePng) {
@@ -531,12 +592,9 @@ Error: ${err.message}`, true);
     }
     if (config.includeSiRefs) {
       args.push("--include-si-refs");
-      if (config.siFile) {
-        args.push(`--si-file=${config.siFile}`);
-      }
     }
-    if (config.isSi) {
-      args.push("--si");
+    if (this.settings.allowUnresolvedRefs) {
+      args.push("--allow-unresolved-refs");
     }
     if (config.texMode === "source") {
       args.push("--tex-source");
@@ -657,17 +715,17 @@ var BuildModal = class extends import_obsidian.Modal {
     this.allFiles = [];
     this.plugin = plugin;
     this.lastConfig = lastConfig;
+    this.documentSet = plugin.loadDocumentSet();
     if (lastConfig) {
       this.config = { ...lastConfig };
     } else {
       this.config = {
+        scope: "both",
         sourceFile: "",
         frontmatterFile: null,
         profile: plugin.settings.defaultProfile,
         usePng: false,
         includeSiRefs: false,
-        siFile: null,
-        isSi: false,
         texMode: "",
         font: plugin.settings.defaultFont,
         fontSize: plugin.settings.defaultFontSize,
@@ -701,11 +759,24 @@ var BuildModal = class extends import_obsidian.Modal {
       button.setButtonText(displayValue);
     };
     update(this.sourceButton, this.config.sourceFile);
-    update(this.frontmatterButton, this.config.frontmatterFile, true);
-    update(this.siFileButton, this.config.siFile, true);
+    update(this.frontmatterButton, this.documentSet.frontmatter, true);
+    update(this.maintextButton, this.documentSet.maintext);
+    update(this.siButton, this.documentSet.si, true);
+    update(this.siFrontmatterButton, this.documentSet.siFrontmatter, true);
+    update(this.fileFrontmatterButton, this.config.frontmatterFile, true);
+  }
+  /** Show the controls that belong to the chosen build scope. */
+  updateScopeVisibility() {
+    const singleFile = this.config.scope === "file";
+    if (this.documentSetContainer) {
+      this.documentSetContainer.style.display = singleFile ? "none" : "block";
+    }
+    if (this.singleFileContainer) {
+      this.singleFileContainer.style.display = singleFile ? "block" : "none";
+    }
   }
   onOpen() {
-    var _a, _b;
+    var _a;
     const { contentEl } = this;
     contentEl.empty();
     contentEl.addClass("manuscript-build-modal");
@@ -713,32 +784,23 @@ var BuildModal = class extends import_obsidian.Modal {
     this.allFiles = this.plugin.getMarkdownFiles();
     const mdFiles = this.allFiles;
     if (mdFiles.length > 0) {
+      if (!this.documentSet.maintext) {
+        this.documentSet.maintext = mdFiles.find((f) => f.includes("maintext")) || mdFiles[0];
+      }
+      if (!this.documentSet.si) {
+        this.documentSet.si = mdFiles.find((f) => f.includes("supp")) || null;
+      }
+      if (!this.documentSet.frontmatter) {
+        this.documentSet.frontmatter = mdFiles.find((f) => f.includes("frontmatter")) || null;
+      }
       if (((_a = this.lastConfig) == null ? void 0 : _a.sourceFile) && mdFiles.includes(this.lastConfig.sourceFile)) {
         this.config.sourceFile = this.lastConfig.sourceFile;
       } else if (!this.config.sourceFile || !mdFiles.includes(this.config.sourceFile)) {
-        const maintext = mdFiles.find((f) => f.includes("maintext"));
-        this.config.sourceFile = maintext || mdFiles[0];
+        this.config.sourceFile = this.documentSet.maintext || mdFiles[0];
       }
-      if (this.lastConfig && this.lastConfig.frontmatterFile !== void 0) {
-        this.config.frontmatterFile = this.lastConfig.frontmatterFile;
-      } else if (this.config.frontmatterFile && mdFiles.includes(this.config.frontmatterFile)) {
-      } else {
-        const frontmatter = mdFiles.find((f) => f.includes("frontmatter"));
-        if (frontmatter) {
-          this.config.frontmatterFile = frontmatter;
-        }
-      }
-      if (((_b = this.lastConfig) == null ? void 0 : _b.siFile) && mdFiles.includes(this.lastConfig.siFile)) {
-        this.config.siFile = this.lastConfig.siFile;
-      } else if (this.config.siFile && mdFiles.includes(this.config.siFile)) {
-      } else {
-        const siFile = mdFiles.find((f) => f.includes("supp"));
-        if (siFile) {
-          this.config.siFile = siFile;
-        } else if (mdFiles.length > 0) {
-          this.config.siFile = mdFiles[0];
-        }
-      }
+    }
+    if (!this.documentSet.si && (this.config.scope === "both" || this.config.scope === "si")) {
+      this.config.scope = "main";
     }
     this.createSectionHeader(contentEl, "Document");
     new import_obsidian.Setting(contentEl).setName("Show files in subfolders").setDesc("Toggle visibility of files located in subdirectories").addToggle((toggle) => {
@@ -748,27 +810,89 @@ var BuildModal = class extends import_obsidian.Modal {
         this.updateFileSelectors();
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Source File").setDesc("The main document to build").addButton((btn) => {
-      this.sourceButton = btn;
-      btn.onClick(() => {
-        const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter((f) => !f.includes("/"));
-        new FileSuggestModal(this.app, visibleFiles, (file) => {
-          this.config.sourceFile = file;
-          this.updateFileSelectors();
-        }).open();
+    new import_obsidian.Setting(contentEl).setName("Build").setDesc("Which documents of this manuscript to build").addDropdown((dropdown) => {
+      this.scopeDropdown = dropdown;
+      dropdown.addOption("both", "Whole manuscript (main text + SI)");
+      dropdown.addOption("main", "Main text only");
+      dropdown.addOption("si", "Supplementary information only");
+      dropdown.addOption("file", "Single file...");
+      dropdown.setValue(this.config.scope);
+      dropdown.onChange((value) => {
+        this.config.scope = value;
+        this.updateScopeVisibility();
       });
     });
-    new import_obsidian.Setting(contentEl).setName("Frontmatter").setDesc("Optional file to prepend (title, authors, etc.)").addButton((btn) => {
+    this.documentSetContainer = contentEl.createDiv();
+    const pickFile = (allowNone, apply, shortcuts = {}) => {
+      const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter((f) => !f.includes("/"));
+      const options = [
+        ...allowNone ? ["None"] : [],
+        ...Object.keys(shortcuts),
+        ...visibleFiles
+      ];
+      new FileSuggestModal(this.app, options, (choice) => {
+        if (choice in shortcuts) {
+          apply(shortcuts[choice]());
+        } else {
+          apply(choice === "None" ? null : choice);
+        }
+        this.updateFileSelectors();
+      }).open();
+    };
+    new import_obsidian.Setting(this.documentSetContainer).setName("Main Text").setDesc("The manuscript's main document").addButton((btn) => {
+      this.maintextButton = btn;
+      btn.onClick(() => pickFile(false, (file) => {
+        this.documentSet.maintext = file;
+      }));
+    });
+    new import_obsidian.Setting(this.documentSetContainer).setName("Frontmatter").setDesc("Optional file prepended to the main text (title, authors, etc.)").addButton((btn) => {
       this.frontmatterButton = btn;
-      btn.onClick(() => {
-        const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter((f) => !f.includes("/"));
-        const options = ["None", ...visibleFiles];
-        new FileSuggestModal(this.app, options, (file) => {
-          this.config.frontmatterFile = file === "None" ? null : file;
-          this.updateFileSelectors();
-        }).open();
-      });
+      btn.onClick(() => pickFile(true, (file) => {
+        this.documentSet.frontmatter = file;
+      }));
     });
+    new import_obsidian.Setting(this.documentSetContainer).setName("Supplementary Information").setDesc("Figures and tables here are numbered S1, S2, ...").addButton((btn) => {
+      this.siButton = btn;
+      btn.onClick(() => pickFile(true, (file) => {
+        var _a2;
+        this.documentSet.si = file;
+        if (!file && (this.config.scope === "both" || this.config.scope === "si")) {
+          this.config.scope = "main";
+          (_a2 = this.scopeDropdown) == null ? void 0 : _a2.setValue("main");
+          this.updateScopeVisibility();
+        }
+      }));
+    });
+    new import_obsidian.Setting(this.documentSetContainer).setName("SI Frontmatter").setDesc(
+      "Optional file prepended to the supplementary information. Pick the main text's frontmatter to reuse the same title page, or a separate file for an SI-specific one."
+    ).addButton((btn) => {
+      this.siFrontmatterButton = btn;
+      btn.onClick(
+        () => pickFile(
+          true,
+          (file) => {
+            this.documentSet.siFrontmatter = file;
+          },
+          {
+            "Same as main text": () => this.documentSet.frontmatter
+          }
+        )
+      );
+    });
+    this.singleFileContainer = contentEl.createDiv();
+    new import_obsidian.Setting(this.singleFileContainer).setName("Source File").setDesc("The document to build").addButton((btn) => {
+      this.sourceButton = btn;
+      btn.onClick(() => pickFile(false, (file) => {
+        this.config.sourceFile = file || "";
+      }));
+    });
+    new import_obsidian.Setting(this.singleFileContainer).setName("Frontmatter").setDesc("Optional file to prepend (title, authors, etc.)").addButton((btn) => {
+      this.fileFrontmatterButton = btn;
+      btn.onClick(() => pickFile(true, (file) => {
+        this.config.frontmatterFile = file;
+      }));
+    });
+    this.updateScopeVisibility();
     this.createSectionHeader(contentEl, "Output");
     const outputGrid = contentEl.createDiv({ cls: "manuscript-settings-grid" });
     let currentFormat = this.config.profile.startsWith("docx") ? "docx" : this.config.profile === "md-flattened" ? "md" : "pdf";
@@ -937,7 +1061,7 @@ var BuildModal = class extends import_obsidian.Modal {
       });
       dropdown.setValue(this.config.margins);
       dropdown.onChange((value) => {
-        var _a2, _b2, _c, _d;
+        var _a2, _b, _c, _d;
         this.config.margins = value;
         if (value && MARGIN_PRESETS[value] && value !== "custom") {
           const preset = MARGIN_PRESETS[value];
@@ -946,7 +1070,7 @@ var BuildModal = class extends import_obsidian.Modal {
           this.config.marginLeft = preset.left;
           this.config.marginRight = preset.right;
           (_a2 = this.marginTopInput) == null ? void 0 : _a2.setValue(preset.top);
-          (_b2 = this.marginBottomInput) == null ? void 0 : _b2.setValue(preset.bottom);
+          (_b = this.marginBottomInput) == null ? void 0 : _b.setValue(preset.bottom);
           (_c = this.marginLeftInput) == null ? void 0 : _c.setValue(preset.left);
           (_d = this.marginRightInput) == null ? void 0 : _d.setValue(preset.right);
         }
@@ -1056,32 +1180,11 @@ var BuildModal = class extends import_obsidian.Modal {
     });
     this.createSectionHeader(contentEl, "Supporting Information");
     const siGrid = contentEl.createDiv({ cls: "manuscript-settings-grid" });
-    new import_obsidian.Setting(siGrid).setClass("manuscript-setting-compact").setName("Include SI References").setDesc("Add SI citations to main bib").addToggle((toggle) => {
+    new import_obsidian.Setting(siGrid).setClass("manuscript-setting-compact").setName("Include SI References").setDesc("List the SI's citations in the main bibliography").addToggle((toggle) => {
       this.siRefsToggle = toggle;
       toggle.setValue(this.config.includeSiRefs);
       toggle.onChange((value) => {
         this.config.includeSiRefs = value;
-        this.siFileContainer.style.display = value ? "block" : "none";
-      });
-    });
-    this.siFileContainer = siGrid.createDiv();
-    new import_obsidian.Setting(this.siFileContainer).setClass("manuscript-setting-compact").setName("SI File").setDesc("File containing SI references").addButton((btn) => {
-      this.siFileButton = btn;
-      btn.onClick(() => {
-        const visibleFiles = this.showAllFiles ? this.allFiles : this.allFiles.filter((f) => !f.includes("/"));
-        const options = ["None", ...visibleFiles];
-        new FileSuggestModal(this.app, options, (file) => {
-          this.config.siFile = file === "None" ? null : file;
-          this.updateFileSelectors();
-        }).open();
-      });
-    });
-    this.siFileContainer.style.display = this.config.includeSiRefs ? "block" : "none";
-    new import_obsidian.Setting(siGrid).setClass("manuscript-setting-compact").setName("SI Formatting").setDesc("S-prefixed figures/tables").addToggle((toggle) => {
-      this.isSiToggle = toggle;
-      toggle.setValue(this.config.isSi);
-      toggle.onChange((value) => {
-        this.config.isSi = value;
       });
     });
     const buttonContainer = contentEl.createDiv({ cls: "modal-button-container" });
@@ -1092,9 +1195,21 @@ var BuildModal = class extends import_obsidian.Modal {
       this.close();
     });
     new import_obsidian.ButtonComponent(buttonContainer).setButtonText("Build").setCta().onClick(() => {
-      if (!this.config.sourceFile) {
-        new import_obsidian.Notice("Please select a source file");
-        return;
+      if (this.config.scope === "file") {
+        if (!this.config.sourceFile) {
+          new import_obsidian.Notice("Please select a source file");
+          return;
+        }
+      } else {
+        if (!this.documentSet.maintext) {
+          new import_obsidian.Notice("Please select the main text");
+          return;
+        }
+        if (!this.documentSet.si && this.config.scope !== "main") {
+          new import_obsidian.Notice("Please select the supplementary information, or build the main text only");
+          return;
+        }
+        this.plugin.saveDocumentSet(this.documentSet);
       }
       this.close();
       this.plugin.executeBuild(this.config);
@@ -1118,7 +1233,6 @@ var BuildModal = class extends import_obsidian.Modal {
     this.config.language = "";
     this.config.usePng = false;
     this.config.includeSiRefs = false;
-    this.config.isSi = false;
     this.config.texMode = "";
     this.config.figureFormat = "png";
     this.config.figureBackground = "white";
@@ -1131,45 +1245,49 @@ var BuildModal = class extends import_obsidian.Modal {
     this.config.visualizeCaptions = settings.defaultVisualizeCaptions;
     this.config.captionStyle = settings.defaultCaptionStyle;
     this.config.digitalGarden = false;
-    const maintext = mdFiles.find((f) => f.includes("maintext"));
-    this.config.sourceFile = maintext || mdFiles[0] || "";
-    const frontmatter = mdFiles.find((f) => f.includes("frontmatter"));
-    this.config.frontmatterFile = frontmatter || null;
-    const siFile = mdFiles.find((f) => f.includes("supp"));
-    this.config.siFile = siFile || mdFiles[0] || null;
+    const maintext = mdFiles.find((f) => f.includes("maintext")) || mdFiles[0] || null;
+    this.documentSet = {
+      maintext,
+      si: mdFiles.find((f) => f.includes("supp")) || null,
+      frontmatter: mdFiles.find((f) => f.includes("frontmatter")) || null,
+      siFrontmatter: null
+    };
+    this.config.scope = this.documentSet.si ? "both" : "main";
+    (_a = this.scopeDropdown) == null ? void 0 : _a.setValue(this.config.scope);
+    this.updateScopeVisibility();
+    this.config.sourceFile = maintext || "";
+    this.config.frontmatterFile = this.documentSet.frontmatter;
     let currentFormat = this.config.profile.startsWith("docx") ? "docx" : "pdf";
     if (currentFormat === "pdf" && this.config.texMode) {
       currentFormat = "latex";
     }
     const profileFormat = currentFormat === "latex" ? "pdf" : currentFormat;
-    (_a = this.formatDropdown) == null ? void 0 : _a.setValue(currentFormat);
+    (_b = this.formatDropdown) == null ? void 0 : _b.setValue(currentFormat);
     this.populateProfiles(this.profileDropdown, profileFormat);
-    (_b = this.profileDropdown) == null ? void 0 : _b.setValue(this.config.profile);
-    (_c = this.fontDropdown) == null ? void 0 : _c.setValue(this.config.font);
-    (_d = this.fontSizeDropdown) == null ? void 0 : _d.setValue(this.config.fontSize);
-    (_e = this.lineSpacingDropdown) == null ? void 0 : _e.setValue(this.config.lineSpacing);
-    (_f = this.paragraphStyleDropdown) == null ? void 0 : _f.setValue(this.config.paragraphStyle);
-    (_g = this.lineNumbersDropdown) == null ? void 0 : _g.setValue("default");
-    (_h = this.pageNumbersDropdown) == null ? void 0 : _h.setValue("default");
-    (_i = this.numberedHeadingsDropdown) == null ? void 0 : _i.setValue("default");
-    (_j = this.languageDropdown) == null ? void 0 : _j.setValue(this.config.language);
-    (_k = this.paperSizeDropdown) == null ? void 0 : _k.setValue(this.config.paperSize);
-    (_l = this.marginsDropdown) == null ? void 0 : _l.setValue(this.config.margins);
-    (_m = this.marginTopInput) == null ? void 0 : _m.setValue(this.config.marginTop);
-    (_n = this.marginBottomInput) == null ? void 0 : _n.setValue(this.config.marginBottom);
-    (_o = this.marginLeftInput) == null ? void 0 : _o.setValue(this.config.marginLeft);
-    (_p = this.marginRightInput) == null ? void 0 : _p.setValue(this.config.marginRight);
-    (_q = this.citationDropdown) == null ? void 0 : _q.setValue(this.config.citationStyle);
-    (_r = this.pngToggle) == null ? void 0 : _r.setValue(this.config.usePng);
-    (_s = this.siRefsToggle) == null ? void 0 : _s.setValue(this.config.includeSiRefs);
-    (_t = this.isSiToggle) == null ? void 0 : _t.setValue(this.config.isSi);
+    (_c = this.profileDropdown) == null ? void 0 : _c.setValue(this.config.profile);
+    (_d = this.fontDropdown) == null ? void 0 : _d.setValue(this.config.font);
+    (_e = this.fontSizeDropdown) == null ? void 0 : _e.setValue(this.config.fontSize);
+    (_f = this.lineSpacingDropdown) == null ? void 0 : _f.setValue(this.config.lineSpacing);
+    (_g = this.paragraphStyleDropdown) == null ? void 0 : _g.setValue(this.config.paragraphStyle);
+    (_h = this.lineNumbersDropdown) == null ? void 0 : _h.setValue("default");
+    (_i = this.pageNumbersDropdown) == null ? void 0 : _i.setValue("default");
+    (_j = this.numberedHeadingsDropdown) == null ? void 0 : _j.setValue("default");
+    (_k = this.languageDropdown) == null ? void 0 : _k.setValue(this.config.language);
+    (_l = this.paperSizeDropdown) == null ? void 0 : _l.setValue(this.config.paperSize);
+    (_m = this.marginsDropdown) == null ? void 0 : _m.setValue(this.config.margins);
+    (_n = this.marginTopInput) == null ? void 0 : _n.setValue(this.config.marginTop);
+    (_o = this.marginBottomInput) == null ? void 0 : _o.setValue(this.config.marginBottom);
+    (_p = this.marginLeftInput) == null ? void 0 : _p.setValue(this.config.marginLeft);
+    (_q = this.marginRightInput) == null ? void 0 : _q.setValue(this.config.marginRight);
+    (_r = this.citationDropdown) == null ? void 0 : _r.setValue(this.config.citationStyle);
+    (_s = this.pngToggle) == null ? void 0 : _s.setValue(this.config.usePng);
+    (_t = this.siRefsToggle) == null ? void 0 : _t.setValue(this.config.includeSiRefs);
     (_u = this.figureFormatDropdown) == null ? void 0 : _u.setValue(this.config.figureFormat);
     (_v = this.figureBackgroundDropdown) == null ? void 0 : _v.setValue(this.config.figureBackground);
     (_w = this.visualizeCaptionsToggle) == null ? void 0 : _w.setValue(this.config.visualizeCaptions);
     (_x = this.captionStyleToggle) == null ? void 0 : _x.setValue(this.config.captionStyle === "html");
     (_y = this.digitalGardenToggle) == null ? void 0 : _y.setValue(this.config.digitalGarden);
     this.updateFormatOptions(currentFormat);
-    this.siFileContainer.style.display = "none";
     if (this.figureBackgroundContainer) {
       this.figureBackgroundContainer.style.display = "block";
     }
@@ -1385,6 +1503,14 @@ var ManuscriptBuildSettingTab = class extends import_obsidian.PluginSettingTab {
       })
     );
     containerEl.createEl("h3", { text: "Behavior", cls: "setting-section-header" });
+    new import_obsidian.Setting(containerEl).setName("Allow Unresolved References").setDesc(
+      "Build even when a @Fig:/@Tbl: reference matches no figure or table. Off (recommended): the build stops and names the reference, instead of writing '\xBFlabel?' into the finished document."
+    ).addToggle(
+      (toggle) => toggle.setValue(this.plugin.settings.allowUnresolvedRefs).onChange(async (value) => {
+        this.plugin.settings.allowUnresolvedRefs = value;
+        await this.plugin.saveSettings();
+      })
+    );
     new import_obsidian.Setting(containerEl).setName("Show Notifications").setDesc("Display build status notifications").addToggle(
       (toggle) => toggle.setValue(this.plugin.settings.showNotifications).onChange(async (value) => {
         this.plugin.settings.showNotifications = value;

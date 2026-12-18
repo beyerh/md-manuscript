@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "frontmatter": "01-md-manuscript-frontmatter.md",
+  "maintext": "02-md-manuscript-maintext.md",
+  "si": "03-md-manuscript_supp_info.md",
+  "si_frontmatter": null
+}

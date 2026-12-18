@@ -279,15 +279,72 @@ The table template looks like this:
 - In the **SI**, references to main-text figures/tables render with plain numbers: `@Fig:figure2 b` → "Figure 2b"
 - In the **main text**, references to SI figures/tables render with the S prefix: `@Fig:homogeneity` → "Figure S5", `@Tbl:parts` → "Table S1"
 
-This works for all output formats (PDF, LaTeX, Word, flattened Markdown) and requires no configuration: the build script scans the other Markdown files in the vault root for `[!figure]`/`[!table]` labels on every build, so numbers always stay in sync. Keep labels unique across the main text and SI.
+This works for all output formats (PDF, LaTeX, Word, flattened Markdown) and needs no setting of its own: on every build the labels of the manuscript's *other* document are collected, so the numbers always stay in sync. Keep labels unique across the main text and SI.
 
-The scan ignores anything that would make those numbers wrong:
+Only the manuscript's **declared document set** is scanned (see [Document set](#document-set)). Documents are never guessed at from filenames, so a stale copy lying in the vault root contributes nothing, whatever it is called, and cannot change the numbers of the live manuscript.
 
-- **Backup copies** are skipped — a file whose name contains `backup`, `bak`, `old`, `orig`, `copy`, `alt` or `draft` (e.g. `02_maintext_backup.md`), or that ends in `~`. A stale copy of the SI left in the vault root would otherwise repeat its labels and silently override the live document.
-- **Fenced code blocks** are skipped, so example callouts in README.md and WRITING.md are not counted as real labels.
+If a reference matches no figure or table in any declared document, **the build stops and names it**:
+
+```
+Error: 1 reference points at a figure or table that no document of this manuscript defines:
+         @fig:phy_pif1_typo  (once)
+       The declared document set is: 02-maintext.md, 03-supp_info.md
+       Check the label for a typo, define it, or remove the reference.
+```
+
+Without this check pandoc-crossref writes the unresolved reference into the finished document as `¿fig:phy_pif1_typo?` — easy to miss in a long PDF, and embarrassing in a submitted one. The commonest cause is a cross-document reference in a manuscript that has not declared its document set, and the error says so.
+
+To build regardless, turn on **Allow Unresolved References** in the plugin settings, or pass `--allow-unresolved-refs`; the check then only warns, and the `¿label?` markers appear in the output.
+
+Two further details of the scan:
+
+- **Fenced code blocks and inline code spans** are skipped, so example callouts and references in README.md and WRITING.md are not counted as real labels or real references.
 - **Transcluded files** are counted in place, not twice: a file pulled in with `![[parts_list.md]]` contributes its figures and tables at the point of transclusion, so tables that follow it are numbered correctly, and it is not scanned again as a document of its own.
 
-If the same label is defined in two scanned files, the first one wins and the build prints a warning naming both.
+If the same label is defined in both declared documents, the first one wins and the build prints a warning naming both.
+
+### Document set
+
+A manuscript is a set of documents, and the set is declared once in `.manuscript.json` in the vault root:
+
+```json
+{
+  "version": 1,
+  "frontmatter": "01-md-manuscript-frontmatter.md",
+  "maintext": "02-md-manuscript-maintext.md",
+  "si": "03-md-manuscript_supp_info.md",
+  "si_frontmatter": null
+}
+```
+
+Declare it in the plugin's build dialog (**Build** → *Whole manuscript*, then pick the files; the file is written when you start the build) or on the command line with interactive mode, option **4) Configure Document Set**.
+
+The **Build** dropdown then chooses what a build covers:
+
+| Choice | Builds |
+| --- | --- |
+| Whole manuscript (main text + SI) | both documents, in one run |
+| Main text only | the declared main text |
+| Supplementary information only | the declared SI |
+| Single file… | any one Markdown file, for drafts and chapters |
+
+Everything that used to be set by hand now follows from the declaration:
+
+- **S-prefixed numbering** applies to the declared SI; there is no "SI Formatting" switch to forget. Forgetting it used to produce an SI numbered "Figure 1" while the main text still referred to "Figure S1".
+- **Cross-document references** are collected from the declared documents only, and an unresolved one stops the build.
+- **Include SI References** no longer needs a separate file picker — the SI is already named.
+- The main text's **frontmatter** comes from the declaration.
+
+On the command line the same choices are `--scope=both`, `--scope=main` and `--scope=si`; `--source=FILE` still builds a single file. `--si` and `--no-si` force the numbering for a one-off build.
+
+#### A title page for the supplementary information
+
+The SI has no title page unless you give it one, through **SI Frontmatter** in the build dialog (`si_frontmatter` in the file). Two ways to use it:
+
+- **The same file as the main text** — choose *Same as main text* in the picker, which fills in that filename. The SI then opens with the same title, authors and affiliations.
+- **A file of its own** — usually better, because an SI title page normally reads "Supplementary Information for: …" and often drops the abstract and keywords. Create a short Markdown file and select it.
+
+Either way the SI's own numbering is unaffected: its figures and tables stay `S1`, `S2`, …
 
 ### Mathematical Equations
 

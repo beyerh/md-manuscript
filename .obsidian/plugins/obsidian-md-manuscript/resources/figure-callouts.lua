@@ -172,7 +172,25 @@ local function is_sublabel_str(text)
   return text:match("^[A-Za-z][A-Z]?$") ~= nil or text:match("^[A-Za-z][A-Z]?[^A-Za-z0-9]") ~= nil
 end
 
+-- Inline containers a reference may be wrapped in, e.g. **@Fig:label a-c**.
+local SPACING_CONTAINERS = {
+  Strong = true, Emph = true, Underline = true, Span = true, Link = true,
+  Quoted = true, SmallCaps = true, Strikeout = true,
+  Subscript = true, Superscript = true,
+}
+
 local function process_citation_spacing(inlines)
+  -- Recurse into containers first. A caption is processed by BlockQuote
+  -- before the top-level Strong/Emph handlers ever see its contents, so a
+  -- wrapped reference would otherwise keep the space between the number and
+  -- its sub-figure label ("Figure 2 e-f" instead of "Figure 2e-f").
+  for idx, inline in ipairs(inlines) do
+    if SPACING_CONTAINERS[inline.t] and inline.content then
+      inline.content = process_citation_spacing(inline.content)
+      inlines[idx] = inline
+    end
+  end
+
   local i = 1
   while i < #inlines do
     local current = inlines[i]

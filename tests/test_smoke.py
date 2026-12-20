@@ -340,5 +340,82 @@ class BuildRefusals(unittest.TestCase):
         self.assertNotIn("Figure S2", text)
 
 
+@unittest.skipUnless(FULL, "slow end-to-end build; run tests/run_tests.py --full")
+class PortableLatexExport(unittest.TestCase):
+    """A .tex export has to carry its figures.
+
+    LaTeX resolves an image path against the .tex that names it, not against
+    the directory the build ran in, so an export whose figures stayed behind
+    in the manuscript folder cannot be compiled anywhere.
+    """
+
+    vault: Path
+    _tmp: tempfile.TemporaryDirectory
+    _previous_cwd: Path
+
+    @classmethod
+    def setUpClass(cls):
+        cls._previous_cwd = Path.cwd()
+        cls._tmp = tempfile.TemporaryDirectory(prefix="md-manuscript-tex-")
+        cls.vault = Path(cls._tmp.name) / "vault"
+        cls.vault.mkdir()
+        (cls.vault / ".obsidian").mkdir()
+        for name in TEMPLATE_FILES:
+            source = REPO_ROOT / name
+            if not source.exists():
+                raise unittest.SkipTest(f"template file missing: {name}")
+            shutil.copy2(source, cls.vault / name)
+        shutil.copytree(REPO_ROOT / "figures", cls.vault / "figures")
+        os.chdir(cls.vault)
+        cls.result = subprocess.run(
+            [sys.executable, str(BUILD_SCRIPT), "--scope=both", "--tex"],
+            cwd=cls.vault, capture_output=True, text=True, timeout=900,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        os.chdir(cls._previous_cwd)
+        cls._tmp.cleanup()
+
+    def tex_files(self):
+        found = sorted((self.vault / "export").glob("*.tex"))
+        self.assertTrue(found, msg=self.result.stdout)
+        return found
+
+    def test_the_export_succeeds(self):
+        self.assertEqual(self.result.returncode, 0, msg=self.result.stdout)
+
+    def test_both_documents_are_exported(self):
+        self.assertEqual(len(self.tex_files()), 2)
+
+    def test_every_referenced_figure_sits_beside_the_tex(self):
+        pattern = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}")
+        for tex in self.tex_files():
+            refs = sorted(set(pattern.findall(tex.read_text(encoding="utf-8"))))
+            self.assertTrue(refs, msg=f"{tex.name} references no figures")
+            for ref in refs:
+                self.assertTrue(
+                    (tex.parent / ref).exists(),
+                    msg=f"{tex.name} references {ref}, which is not beside it",
+                )
+
+    def test_the_figures_are_copied_not_moved(self):
+        # The manuscript must still be buildable afterwards.
+        self.assertTrue((self.vault / "figures").is_dir())
+        self.assertTrue(any((self.vault / "figures").iterdir()))
+
+    def test_the_copies_match_the_originals(self):
+        copied = self.vault / "export" / "figures"
+        self.assertTrue(copied.is_dir())
+        for figure in copied.rglob("*"):
+            if figure.is_file():
+                original = self.vault / figure.relative_to(self.vault / "export")
+                self.assertTrue(original.exists(), msg=f"no original for {figure}")
+                self.assertEqual(
+                    figure.read_bytes(), original.read_bytes(),
+                    msg=f"{figure.name} differs from the original",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

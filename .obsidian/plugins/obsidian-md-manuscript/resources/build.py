@@ -662,6 +662,45 @@ def convert_tex_file_to_body_only(tex_path: str) -> None:
     path.write_text(body)
 
 
+INCLUDEGRAPHICS_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]*)\}")
+
+
+def copy_figures_beside_tex(tex_path: str) -> None:
+    """Copy every figure a .tex references to the same relative path beside it.
+
+    Pandoc writes image paths as the manuscript spells them, relative to the
+    manuscript's own directory, but the .tex is written to the export
+    directory. LaTeX resolves those paths against the .tex, so without this
+    the export cannot be compiled at all -- and a .tex sent to a journal would
+    arrive without its figures. Copying them keeps the export self-contained.
+    """
+    path = Path(tex_path)
+    if not path.exists():
+        return
+
+    base = path.parent
+    copied, missing = 0, []
+    for ref in sorted(set(INCLUDEGRAPHICS_RE.findall(path.read_text()))):
+        if not ref or Path(ref).is_absolute() or ref.startswith(".."):
+            continue  # already resolvable from anywhere, or deliberately outside
+        source = Path(ref)
+        if not source.exists():
+            missing.append(ref)
+            continue
+        target = base / ref
+        if target.exists() and target.samefile(source):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        copied += 1
+
+    if copied:
+        where = base if str(base) else Path(".")
+        print(f"   Copied {copied} figure{'s' if copied != 1 else ''} to {where}/")
+    for ref in missing:
+        print(f"   Warning: the .tex references {ref}, which was not found.")
+
+
 def apply_font_overrides_to_defaults_file(
     defaults_path: str,
     font: Optional[str] = None,
@@ -2220,6 +2259,11 @@ def build_document(settings: BuildSettings) -> None:
     
     if fmt == "latex" and tex_mode == "body":
         convert_tex_file_to_body_only(output_file)
+
+    # The .tex refers to figures the way the manuscript does, so they have to
+    # sit beside it for the export to compile.
+    if fmt == "latex":
+        copy_figures_beside_tex(output_file)
 
     # Cleanup
     # Remove temporary files
